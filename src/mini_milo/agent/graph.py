@@ -25,7 +25,9 @@ from mini_milo.tools import AgentTools, ToolError
 MAX_TOOL_CALLS_PER_ATTEMPT = 30
 MAX_TOKENS_PER_CALL = 4000
 MAX_ATTEMPTS = 2  # one retry per step
-GLOBAL_TOKEN_BUDGET = 500_000
+# Measured: one busy CR-01 attempt burns ~500k prompt tokens under strategy A
+# (full history resent every call). Budget an episode, not a step.
+GLOBAL_TOKEN_BUDGET = 3_000_000
 
 SYSTEM_PROMPT = """\
 You are a coding agent working on TinyShop, a FastAPI + SQLite shop backend.
@@ -118,7 +120,11 @@ def build_graph(
 
     def act(state: AgentState) -> dict[str, Any]:
         if state.get("budget_exhausted"):
-            logger.event("budget_exhausted", step=state.get("step_id"))
+            logger.event(
+                "budget_exhausted", step=state.get("step_id"),
+                prompt_tokens=state.get("prompt_tokens", 0),
+                completion_tokens=state.get("completion_tokens", 0),
+            )
             return {"step_status": "failed", "act_outcome": ""}
         if state.get("tool_calls", 0) >= MAX_TOOL_CALLS_PER_ATTEMPT:
             # End the attempt: decide() will retry or fail the step. Routing
