@@ -17,7 +17,17 @@ from dataclasses import dataclass
 from mini_milo.sandbox import ExecResult, Sandbox
 
 MAX_OUTPUT_CHARS = 20_000
+MAX_TEST_OUTPUT_CHARS = 4_000
 WRITABLE_PREFIXES = ("app/",)
+
+
+def _compact_test_output(output: str) -> str:
+    """Keep the informative tail of a pytest run, not the whole traceback wall."""
+    if len(output) <= MAX_TEST_OUTPUT_CHARS:
+        return output
+    head = output[:400]
+    tail = output[-(MAX_TEST_OUTPUT_CHARS - 500) :]
+    return f"{head}\n... [test output truncated] ...\n{tail}"
 
 
 class ToolError(Exception):
@@ -92,9 +102,14 @@ class AgentTools:
 
     def run_tests(self) -> ToolReport:
         """Run the visible test suite (base + earlier steps). Hidden tests are
-        never present in the workspace during an episode."""
+        never present in the workspace during an episode.
+
+        Output is compacted: the tail of a pytest run (short summary + the
+        last failures) is what matters, and full tracebacks resent on every
+        future LLM call are pure cost. Real CI systems truncate the same way.
+        """
         result = self.sandbox.run_pytest()
-        return ToolReport(result.ok, _clamp(result.output))
+        return ToolReport(result.ok, _compact_test_output(result.output))
 
     # -- git checkpoints -------------------------------------------------------------
 

@@ -49,6 +49,10 @@ Rules:
 - If tests fail, read the output, fix the cause, and run them again.
 - NEVER say done without changing code: reading files and running the
   untouched test suite proves nothing. Implement the change request first.
+- Work efficiently: read only the files you actually need (a few, not all),
+  then start changing code. Do not repeat an action that already failed.
+- Prefer write_file for whole-file changes; use apply_patch only for small,
+  surgical edits with exact context lines.
 """
 
 
