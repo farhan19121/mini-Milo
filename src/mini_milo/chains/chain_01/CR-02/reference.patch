@@ -1,0 +1,250 @@
+diff --git a/app/db.py b/app/db.py
+index 57291c1..19bcbae 100644
+--- a/app/db.py
++++ b/app/db.py
+@@ -27,7 +27,14 @@ CREATE TABLE IF NOT EXISTS orders (
+     subtotal_cents INTEGER NOT NULL CHECK (subtotal_cents >= 0),
+     discount_cents INTEGER NOT NULL DEFAULT 0 CHECK (discount_cents >= 0),
+     total_cents INTEGER NOT NULL CHECK (total_cents >= 0),
+-    created_at TEXT NOT NULL
++    created_at TEXT NOT NULL,
++    discount_code TEXT
++);
++
++CREATE TABLE IF NOT EXISTS discount_codes (
++    id INTEGER PRIMARY KEY AUTOINCREMENT,
++    code TEXT NOT NULL UNIQUE,
++    percent_off INTEGER NOT NULL CHECK (percent_off BETWEEN 1 AND 100)
+ );
+ 
+ CREATE TABLE IF NOT EXISTS order_items (
+diff --git a/app/main.py b/app/main.py
+index 805ea97..0a9b25b 100644
+--- a/app/main.py
++++ b/app/main.py
+@@ -3,7 +3,7 @@ from fastapi.responses import JSONResponse
+ 
+ from app.db import init_db
+ from app.repositories import ConflictError, NotFoundError
+-from app.routes import customers, orders, products
++from app.routes import customers, discount_codes, orders, products
+ 
+ 
+ def create_app(db_path: str | None = None) -> FastAPI:
+@@ -28,6 +28,7 @@ def create_app(db_path: str | None = None) -> FastAPI:
+     app.include_router(products.router)
+     app.include_router(customers.router)
+     app.include_router(orders.router)
++    app.include_router(discount_codes.router)
+     return app
+ 
+ 
+diff --git a/app/repositories.py b/app/repositories.py
+index e2e3954..4b20fea 100644
+--- a/app/repositories.py
++++ b/app/repositories.py
+@@ -111,15 +111,25 @@ def insert_order(
+     discount_cents: int,
+     total_cents: int,
+     created_at: str,
++    discount_code: str | None = None,
+ ) -> int:
+     cursor = conn.execute(
+         """
+         INSERT INTO orders (
+-            customer_id, status, subtotal_cents, discount_cents, total_cents, created_at
++            customer_id, status, subtotal_cents, discount_cents, total_cents,
++            created_at, discount_code
+         )
+-        VALUES (?, ?, ?, ?, ?, ?)
++        VALUES (?, ?, ?, ?, ?, ?, ?)
+         """,
+-        (customer_id, status, subtotal_cents, discount_cents, total_cents, created_at),
++        (
++            customer_id,
++            status,
++            subtotal_cents,
++            discount_cents,
++            total_cents,
++            created_at,
++            discount_code,
++        ),
+     )
+     assert cursor.lastrowid is not None
+     return cursor.lastrowid
+@@ -155,3 +165,27 @@ def get_order_with_items(
+     order = dict(order_row)
+     order["items"] = [dict(row) for row in item_rows]
+     return order
++
++
++def create_discount_code(
++    conn: sqlite3.Connection, *, code: str, percent_off: int
++) -> dict[str, Any]:
++    try:
++        cursor = conn.execute(
++            "INSERT INTO discount_codes (code, percent_off) VALUES (?, ?)",
++            (code, percent_off),
++        )
++        conn.commit()
++    except sqlite3.IntegrityError as exc:
++        conn.rollback()
++        raise ConflictError(f"Discount code '{code}' already exists") from exc
++    row = conn.execute(
++        "SELECT * FROM discount_codes WHERE id = ?", (cursor.lastrowid,)
++    ).fetchone()
++    return dict(row)
++
++
++def get_discount_code(conn: sqlite3.Connection, code: str) -> dict[str, Any] | None:
++    """Look up a code; `code` must already be normalized (trimmed, uppercase)."""
++    row = conn.execute("SELECT * FROM discount_codes WHERE code = ?", (code,)).fetchone()
++    return dict(row) if row is not None else None
+diff --git a/app/routes/discount_codes.py b/app/routes/discount_codes.py
+new file mode 100644
+index 0000000..e14da34
+--- /dev/null
++++ b/app/routes/discount_codes.py
+@@ -0,0 +1,27 @@
++import sqlite3
++
++from fastapi import APIRouter, Depends, status
++
++from app import repositories
++from app.db import get_db
++from app.repositories import NotFoundError
++from app.schemas import DiscountCodeCreate, DiscountCodeOut, normalize_code
++
++router = APIRouter(prefix="/discount-codes", tags=["discount-codes"])
++
++
++@router.post("", response_model=DiscountCodeOut, status_code=status.HTTP_201_CREATED)
++def create_discount_code(
++    payload: DiscountCodeCreate, db: sqlite3.Connection = Depends(get_db)
++) -> dict:
++    return repositories.create_discount_code(
++        db, code=payload.code, percent_off=payload.percent_off
++    )
++
++
++@router.get("/{code}", response_model=DiscountCodeOut)
++def get_discount_code(code: str, db: sqlite3.Connection = Depends(get_db)) -> dict:
++    found = repositories.get_discount_code(db, normalize_code(code))
++    if found is None:
++        raise NotFoundError(f"Discount code '{code}' not found")
++    return found
+diff --git a/app/schemas.py b/app/schemas.py
+index a0cef6b..c5b2cec 100644
+--- a/app/schemas.py
++++ b/app/schemas.py
+@@ -1,5 +1,5 @@
+ from datetime import datetime
+-from pydantic import BaseModel, Field
++from pydantic import BaseModel, Field, field_validator
+ 
+ 
+ class ProductCreate(BaseModel):
+@@ -36,9 +36,25 @@ class OrderItemCreate(BaseModel):
+     quantity: int = Field(gt=0)
+ 
+ 
++def normalize_code(value: str) -> str:
++    """Discount codes are matched case-insensitively: trim whitespace, uppercase."""
++    return value.strip().upper()
++
++
+ class OrderCreate(BaseModel):
+     customer_id: int = Field(gt=0)
+     items: list[OrderItemCreate] = Field(min_length=1)
++    code: str | None = None
++
++    @field_validator("code")
++    @classmethod
++    def _normalize_code(cls, value: str | None) -> str | None:
++        if value is None:
++            return None
++        value = normalize_code(value)
++        if not value:
++            raise ValueError("code must not be blank")
++        return value
+ 
+ 
+ class OrderItemOut(BaseModel):
+@@ -57,4 +73,24 @@ class OrderOut(BaseModel):
+     discount_cents: int
+     total_cents: int
+     created_at: datetime
++    discount_code: str | None = None
+     items: list[OrderItemOut]
++
++
++class DiscountCodeCreate(BaseModel):
++    code: str
++    percent_off: int = Field(ge=1, le=100)
++
++    @field_validator("code")
++    @classmethod
++    def _normalize_code(cls, value: str) -> str:
++        value = normalize_code(value)
++        if not value:
++            raise ValueError("code must not be blank")
++        return value
++
++
++class DiscountCodeOut(BaseModel):
++    id: int
++    code: str
++    percent_off: int
+diff --git a/app/services/orders.py b/app/services/orders.py
+index 0593c2a..096ed06 100644
+--- a/app/services/orders.py
++++ b/app/services/orders.py
+@@ -36,7 +36,16 @@ def create_order(
+         if products_by_id[product_id]["stock"] < total_qty:
+             raise ConflictError(f"Insufficient stock for product {product_id}")
+ 
+-    totals = compute_totals([(qty, unit_price) for _, qty, unit_price in line_items])
++    discount_code: dict[str, Any] | None = None
++    if payload.code is not None:
++        discount_code = repositories.get_discount_code(conn, payload.code)
++        if discount_code is None:
++            raise NotFoundError(f"Discount code '{payload.code}' not found")
++
++    totals = compute_totals(
++        [(qty, unit_price) for _, qty, unit_price in line_items],
++        percent_off=discount_code["percent_off"] if discount_code else 0,
++    )
+ 
+     try:
+         for product_id, total_qty in qty_by_product.items():
+@@ -51,6 +60,7 @@ def create_order(
+             discount_cents=totals.discount_cents,
+             total_cents=totals.total_cents,
+             created_at=now.isoformat(),
++            discount_code=discount_code["code"] if discount_code else None,
+         )
+         for product_id, quantity, unit_price_cents in line_items:
+             repositories.insert_order_item(
+diff --git a/app/services/pricing.py b/app/services/pricing.py
+index 5f27e6d..3412c9e 100644
+--- a/app/services/pricing.py
++++ b/app/services/pricing.py
+@@ -8,10 +8,15 @@ class OrderTotals:
+     total_cents: int
+ 
+ 
+-def compute_totals(line_items: list[tuple[int, int]]) -> OrderTotals:
+-    """Compute order totals in integer cents from (quantity, unit_price_cents) pairs."""
++def compute_totals(
++    line_items: list[tuple[int, int]], percent_off: int = 0
++) -> OrderTotals:
++    """Compute order totals in integer cents from (quantity, unit_price_cents) pairs.
++
++    The discount is a percentage of the whole-order subtotal, rounded half up.
++    """
+     subtotal_cents = sum(quantity * unit_price_cents for quantity, unit_price_cents in line_items)
+-    discount_cents = 0
++    discount_cents = (subtotal_cents * percent_off + 50) // 100
+     total_cents = subtotal_cents - discount_cents
+     return OrderTotals(
+         subtotal_cents=subtotal_cents,

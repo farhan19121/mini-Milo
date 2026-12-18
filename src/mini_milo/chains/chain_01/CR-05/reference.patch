@@ -1,0 +1,142 @@
+diff --git a/app/db.py b/app/db.py
+index 0d4da2e..0975a0b 100644
+--- a/app/db.py
++++ b/app/db.py
+@@ -29,7 +29,8 @@ CREATE TABLE IF NOT EXISTS orders (
+     total_cents INTEGER NOT NULL CHECK (total_cents >= 0),
+     created_at TEXT NOT NULL,
+     discount_code TEXT,
+-    points_earned INTEGER NOT NULL DEFAULT 0 CHECK (points_earned >= 0)
++    points_earned INTEGER NOT NULL DEFAULT 0 CHECK (points_earned >= 0),
++    points_redeemed INTEGER NOT NULL DEFAULT 0 CHECK (points_redeemed >= 0)
+ );
+ 
+ CREATE TABLE IF NOT EXISTS discount_codes (
+diff --git a/app/repositories.py b/app/repositories.py
+index 56e7f40..e7643ba 100644
+--- a/app/repositories.py
++++ b/app/repositories.py
+@@ -113,14 +113,15 @@ def insert_order(
+     created_at: str,
+     discount_code: str | None = None,
+     points_earned: int = 0,
++    points_redeemed: int = 0,
+ ) -> int:
+     cursor = conn.execute(
+         """
+         INSERT INTO orders (
+             customer_id, status, subtotal_cents, discount_cents, total_cents,
+-            created_at, discount_code, points_earned
++            created_at, discount_code, points_earned, points_redeemed
+         )
+-        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
++        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+         """,
+         (
+             customer_id,
+@@ -131,6 +132,7 @@ def insert_order(
+             created_at,
+             discount_code,
+             points_earned,
++            points_redeemed,
+         ),
+     )
+     assert cursor.lastrowid is not None
+@@ -221,3 +223,16 @@ def add_loyalty_points(conn: sqlite3.Connection, customer_id: int, points: int)
+         "UPDATE customers SET loyalty_points = loyalty_points + ? WHERE id = ?",
+         (points, customer_id),
+     )
++
++
++def redeem_loyalty_points(conn: sqlite3.Connection, customer_id: int, points: int) -> bool:
++    """Deduct points; returns False if insufficient points."""
++    cursor = conn.execute(
++        """
++        UPDATE customers
++        SET loyalty_points = loyalty_points - ?
++        WHERE id = ? AND loyalty_points >= ?
++        """,
++        (points, customer_id, points),
++    )
++    return cursor.rowcount == 1
+diff --git a/app/schemas.py b/app/schemas.py
+index 9444cb6..d4a1791 100644
+--- a/app/schemas.py
++++ b/app/schemas.py
+@@ -45,6 +45,7 @@ class OrderCreate(BaseModel):
+     customer_id: int = Field(gt=0)
+     items: list[OrderItemCreate] = Field(min_length=1)
+     code: str | None = None
++    points_to_redeem: int = Field(default=0, ge=0)
+ 
+     @field_validator("code")
+     @classmethod
+@@ -75,6 +76,7 @@ class OrderOut(BaseModel):
+     created_at: datetime
+     discount_code: str | None = None
+     points_earned: int = 0
++    points_redeemed: int = 0
+     items: list[OrderItemOut]
+ 
+ 
+diff --git a/app/services/orders.py b/app/services/orders.py
+index 078330f..aab6bd8 100644
+--- a/app/services/orders.py
++++ b/app/services/orders.py
+@@ -5,8 +5,7 @@ from typing import Any
+ from app import repositories
+ from app.repositories import ConflictError, NotFoundError
+ from app.schemas import OrderCreate
+-from datetime import datetime
+-from app.services.pricing import compute_totals
++from app.services.pricing import compute_totals, OrderTotals
+ 
+ 
+ def _check_code_is_usable(
+@@ -68,14 +67,31 @@ def create_order(
+         percent_off=discount_code["percent_off"] if discount_code else 0,
+     )
+ 
+-    # One loyalty point per full 100 cents of the final (post-discount) total.
++    # Apply points redemption (1 point = 1 cent) on the discounted total
++    points_to_redeem = payload.points_to_redeem or 0
++    if points_to_redeem > totals.total_cents:
++        raise ConflictError("Points exceed order total")
++    if points_to_redeem > 0:
++        customer = repositories.get_customer(conn, payload.customer_id)
++        if customer["loyalty_points"] < points_to_redeem:
++            raise ConflictError("Insufficient loyalty points")
++
++    # One loyalty point per full 100 cents of the final (post-discount, pre-redemption) total.
+     points_earned = totals.total_cents // 100
+ 
++    # Adjust total for points redemption
++    totals = OrderTotals(
++        subtotal_cents=totals.subtotal_cents,
++        discount_cents=totals.discount_cents,
++        total_cents=totals.total_cents - points_to_redeem,
++    )
++
+     try:
+         for product_id, total_qty in qty_by_product.items():
+             if not repositories.decrement_product_stock(conn, product_id, total_qty):
+                 raise ConflictError(f"Insufficient stock for product {product_id}")
+ 
++        points_to_redeem = payload.points_to_redeem or 0
+         order_id = repositories.insert_order(
+             conn,
+             customer_id=payload.customer_id,
+@@ -86,9 +102,13 @@ def create_order(
+             created_at=now.isoformat(),
+             discount_code=discount_code["code"] if discount_code else None,
+             points_earned=points_earned,
++            points_redeemed=points_to_redeem,
+         )
+         if points_earned > 0:
+             repositories.add_loyalty_points(conn, payload.customer_id, points_earned)
++        if points_to_redeem > 0:
++            if not repositories.redeem_loyalty_points(conn, payload.customer_id, points_to_redeem):
++                raise ConflictError("Insufficient loyalty points")
+         if discount_code is not None and not repositories.consume_discount_code_use(
+             conn, discount_code["id"]
+         ):

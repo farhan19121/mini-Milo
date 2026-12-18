@@ -1,0 +1,92 @@
+diff --git a/app/db.py b/app/db.py
+index 06e39b3..0d4da2e 100644
+--- a/app/db.py
++++ b/app/db.py
+@@ -28,7 +28,8 @@ CREATE TABLE IF NOT EXISTS orders (
+     discount_cents INTEGER NOT NULL DEFAULT 0 CHECK (discount_cents >= 0),
+     total_cents INTEGER NOT NULL CHECK (total_cents >= 0),
+     created_at TEXT NOT NULL,
+-    discount_code TEXT
++    discount_code TEXT,
++    points_earned INTEGER NOT NULL DEFAULT 0 CHECK (points_earned >= 0)
+ );
+ 
+ CREATE TABLE IF NOT EXISTS discount_codes (
+diff --git a/app/repositories.py b/app/repositories.py
+index abccbc1..56e7f40 100644
+--- a/app/repositories.py
++++ b/app/repositories.py
+@@ -112,14 +112,15 @@ def insert_order(
+     total_cents: int,
+     created_at: str,
+     discount_code: str | None = None,
++    points_earned: int = 0,
+ ) -> int:
+     cursor = conn.execute(
+         """
+         INSERT INTO orders (
+             customer_id, status, subtotal_cents, discount_cents, total_cents,
+-            created_at, discount_code
++            created_at, discount_code, points_earned
+         )
+-        VALUES (?, ?, ?, ?, ?, ?, ?)
++        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+         """,
+         (
+             customer_id,
+@@ -129,6 +130,7 @@ def insert_order(
+             total_cents,
+             created_at,
+             discount_code,
++            points_earned,
+         ),
+     )
+     assert cursor.lastrowid is not None
+@@ -212,3 +214,10 @@ def consume_discount_code_use(conn: sqlite3.Connection, code_id: int) -> bool:
+         (code_id,),
+     )
+     return cursor.rowcount == 1
++
++
++def add_loyalty_points(conn: sqlite3.Connection, customer_id: int, points: int) -> None:
++    conn.execute(
++        "UPDATE customers SET loyalty_points = loyalty_points + ? WHERE id = ?",
++        (points, customer_id),
++    )
+diff --git a/app/schemas.py b/app/schemas.py
+index 1806864..9444cb6 100644
+--- a/app/schemas.py
++++ b/app/schemas.py
+@@ -74,6 +74,7 @@ class OrderOut(BaseModel):
+     total_cents: int
+     created_at: datetime
+     discount_code: str | None = None
++    points_earned: int = 0
+     items: list[OrderItemOut]
+ 
+ 
+diff --git a/app/services/orders.py b/app/services/orders.py
+index 169ada5..078330f 100644
+--- a/app/services/orders.py
++++ b/app/services/orders.py
+@@ -68,6 +68,9 @@ def create_order(
+         percent_off=discount_code["percent_off"] if discount_code else 0,
+     )
+ 
++    # One loyalty point per full 100 cents of the final (post-discount) total.
++    points_earned = totals.total_cents // 100
++
+     try:
+         for product_id, total_qty in qty_by_product.items():
+             if not repositories.decrement_product_stock(conn, product_id, total_qty):
+@@ -82,7 +85,10 @@ def create_order(
+             total_cents=totals.total_cents,
+             created_at=now.isoformat(),
+             discount_code=discount_code["code"] if discount_code else None,
++            points_earned=points_earned,
+         )
++        if points_earned > 0:
++            repositories.add_loyalty_points(conn, payload.customer_id, points_earned)
+         if discount_code is not None and not repositories.consume_discount_code_use(
+             conn, discount_code["id"]
+         ):

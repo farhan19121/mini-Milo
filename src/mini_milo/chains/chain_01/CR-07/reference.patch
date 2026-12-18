@@ -1,0 +1,208 @@
+diff --git a/app/db.py b/app/db.py
+index 0975a0b..aed666c 100644
+--- a/app/db.py
++++ b/app/db.py
+@@ -30,7 +30,9 @@ CREATE TABLE IF NOT EXISTS orders (
+     created_at TEXT NOT NULL,
+     discount_code TEXT,
+     points_earned INTEGER NOT NULL DEFAULT 0 CHECK (points_earned >= 0),
+-    points_redeemed INTEGER NOT NULL DEFAULT 0 CHECK (points_redeemed >= 0)
++    points_redeemed INTEGER NOT NULL DEFAULT 0 CHECK (points_redeemed >= 0),
++    tax_cents INTEGER NOT NULL DEFAULT 0 CHECK (tax_cents >= 0),
++    tax_region TEXT
+ );
+ 
+ CREATE TABLE IF NOT EXISTS discount_codes (
+@@ -43,6 +45,13 @@ CREATE TABLE IF NOT EXISTS discount_codes (
+     times_used INTEGER NOT NULL DEFAULT 0
+ );
+ 
++CREATE TABLE IF NOT EXISTS tax_rates (
++    region TEXT NOT NULL,
++    category TEXT NOT NULL,
++    rate_basis_points INTEGER NOT NULL CHECK (rate_basis_points >= 0),
++    PRIMARY KEY (region, category)
++);
++
+ CREATE TABLE IF NOT EXISTS order_items (
+     id INTEGER PRIMARY KEY AUTOINCREMENT,
+     order_id INTEGER NOT NULL REFERENCES orders(id),
+@@ -50,6 +59,14 @@ CREATE TABLE IF NOT EXISTS order_items (
+     quantity INTEGER NOT NULL CHECK (quantity > 0),
+     unit_price_cents INTEGER NOT NULL CHECK (unit_price_cents >= 0)
+ );
++
++INSERT OR IGNORE INTO tax_rates (region, category, rate_basis_points) VALUES
++    ('standard', 'general', 1000),
++    ('standard', 'food', 500),
++    ('standard', 'books', 0),
++    ('luxury', 'general', 2000),
++    ('luxury', 'food', 2000),
++    ('luxury', 'books', 2000);
+ """
+ 
+ 
+diff --git a/app/repositories.py b/app/repositories.py
+index 5c47d0a..d38c907 100644
+--- a/app/repositories.py
++++ b/app/repositories.py
+@@ -114,14 +114,17 @@ def insert_order(
+     discount_code: str | None = None,
+     points_earned: int = 0,
+     points_redeemed: int = 0,
++    tax_cents: int = 0,
++    tax_region: str | None = None,
+ ) -> int:
+     cursor = conn.execute(
+         """
+         INSERT INTO orders (
+             customer_id, status, subtotal_cents, discount_cents, total_cents,
+-            created_at, discount_code, points_earned, points_redeemed
++            created_at, discount_code, points_earned, points_redeemed,
++            tax_cents, tax_region
+         )
+-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
++        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         """,
+         (
+             customer_id,
+@@ -133,6 +136,8 @@ def insert_order(
+             discount_code,
+             points_earned,
+             points_redeemed,
++            tax_cents,
++            tax_region,
+         ),
+     )
+     assert cursor.lastrowid is not None
+@@ -317,3 +322,12 @@ def cancel_order(
+     
+     conn.commit()
+     return get_order_with_items(conn, order_id)
++
++
++def get_tax_rate(conn: sqlite3.Connection, region: str, category: str) -> int:
++    """Return the tax rate in basis points for a region/category, or 0 if unknown."""
++    row = conn.execute(
++        "SELECT rate_basis_points FROM tax_rates WHERE region = ? AND category = ?",
++        (region, category),
++    ).fetchone()
++    return row["rate_basis_points"] if row is not None else 0
+diff --git a/app/schemas.py b/app/schemas.py
+index d4a1791..1b4dd1e 100644
+--- a/app/schemas.py
++++ b/app/schemas.py
+@@ -46,6 +46,7 @@ class OrderCreate(BaseModel):
+     items: list[OrderItemCreate] = Field(min_length=1)
+     code: str | None = None
+     points_to_redeem: int = Field(default=0, ge=0)
++    tax_region: str | None = None
+ 
+     @field_validator("code")
+     @classmethod
+@@ -77,6 +78,8 @@ class OrderOut(BaseModel):
+     discount_code: str | None = None
+     points_earned: int = 0
+     points_redeemed: int = 0
++    tax_cents: int = 0
++    tax_region: str | None = None
+     items: list[OrderItemOut]
+ 
+ 
+diff --git a/app/services/orders.py b/app/services/orders.py
+index aab6bd8..0214420 100644
+--- a/app/services/orders.py
++++ b/app/services/orders.py
+@@ -5,7 +5,12 @@ from typing import Any
+ from app import repositories
+ from app.repositories import ConflictError, NotFoundError
+ from app.schemas import OrderCreate
+-from app.services.pricing import compute_totals, OrderTotals
++from app.services.pricing import (
++    OrderTotals,
++    allocate_prorate,
++    compute_tax_cents,
++    compute_totals,
++)
+ 
+ 
+ def _check_code_is_usable(
+@@ -86,6 +91,20 @@ def create_order(
+         total_cents=totals.total_cents - points_to_redeem,
+     )
+ 
++    # Tax is optional: absent tax_region means no tax and an unchanged total.
++    tax_cents = 0
++    if payload.tax_region is not None:
++        line_total_cents = [qty * unit_price for _, qty, unit_price in line_items]
++        categories = [products_by_id[product_id]["category"] for product_id, _, _ in line_items]
++        allocations = allocate_prorate(totals.total_cents, line_total_cents)
++        tax_cents = compute_tax_cents(
++            allocations,
++            categories,
++            payload.tax_region,
++            lambda region, category: repositories.get_tax_rate(conn, region, category),
++        )
++    grand_total_cents = totals.total_cents + tax_cents
++
+     try:
+         for product_id, total_qty in qty_by_product.items():
+             if not repositories.decrement_product_stock(conn, product_id, total_qty):
+@@ -98,11 +117,13 @@ def create_order(
+             status="confirmed",
+             subtotal_cents=totals.subtotal_cents,
+             discount_cents=totals.discount_cents,
+-            total_cents=totals.total_cents,
++            total_cents=grand_total_cents,
+             created_at=now.isoformat(),
+             discount_code=discount_code["code"] if discount_code else None,
+             points_earned=points_earned,
+             points_redeemed=points_to_redeem,
++            tax_cents=tax_cents,
++            tax_region=payload.tax_region,
+         )
+         if points_earned > 0:
+             repositories.add_loyalty_points(conn, payload.customer_id, points_earned)
+diff --git a/app/services/pricing.py b/app/services/pricing.py
+index 3412c9e..f1ab3fd 100644
+--- a/app/services/pricing.py
++++ b/app/services/pricing.py
+@@ -23,3 +23,38 @@ def compute_totals(
+         discount_cents=discount_cents,
+         total_cents=total_cents,
+     )
++
++
++def allocate_prorate(total_cents: int, line_totals: list[int]) -> list[int]:
++    """Split total_cents across lines proportionally to line_totals.
++
++    Each line (except the last) gets floor(total_cents * line / sum(line_totals));
++    the last line absorbs the remainder so the allocations sum exactly to
++    total_cents. A zero subtotal (or zero total) allocates nothing.
++    """
++    if not line_totals:
++        return []
++    denominator = sum(line_totals)
++    if denominator == 0 or total_cents == 0:
++        return [0] * len(line_totals)
++    allocations = [(total_cents * lt) // denominator for lt in line_totals[:-1]]
++    allocations.append(total_cents - sum(allocations))
++    return allocations
++
++
++def compute_tax_cents(
++    allocations: list[int],
++    categories: list[str],
++    tax_region: str,
++    get_tax_rate,
++) -> int:
++    """Sum per-line tax: rate looked up by (tax_region, category), in basis points.
++
++    Each line is rounded half up: (alloc * rate_bp + 5000) // 10000.
++    Unknown region or category yields rate 0, i.e. no tax on that line.
++    """
++    total_tax = 0
++    for alloc, category in zip(allocations, categories):
++        rate_bp = get_tax_rate(tax_region, category)
++        total_tax += (alloc * rate_bp + 5000) // 10000
++    return total_tax

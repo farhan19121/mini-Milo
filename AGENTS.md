@@ -1,0 +1,496 @@
+# mini-MILO: Master Plan and Agent Handoff
+
+> **For any coding agent (Claude Code, Codex, Cursor, etc.):** read this whole
+> file first. It contains the goal, the decisions already made, the exact state
+> of the repository, and the next actions. Work from "Resume protocol" below,
+> and update "Current status" whenever you finish a unit of work.
+>
+> Place this file at the repository root as `AGENTS.md`. For Claude Code, also
+> copy it to `CLAUDE.md`.
+
+Last updated: 2026-12-18.
+
+---
+
+## 1. Why this project exists
+
+The owner (a developer in Indore, India) wants a standout public project to
+get hired at **Ethara.AI**. The plan is to build it, post it on X with a demo,
+tag the company, and apply through their careers page.
+
+### What Ethara.AI is (from their public site only)
+- Tagline: "Reinforcement Learning as a Service for AGI". They design **RL
+  environments, feedback systems, and evaluation pipelines** for AI labs.
+- Their loop: benchmark dataset -> custom harness -> custom inference ->
+  two-layer evaluation (automated system checks, then structured rubrics) ->
+  retrain on the reward signal.
+- Flagship environment **MILO-Bench**: long-horizon software evolution built
+  from real repository history, tasks of 2 to 86 sequential pull requests,
+  8 languages, hermetic Docker, test oracles.
+- Their research theme, the **"Long-Horizon Gap"**: agent success does not
+  degrade gradually, it collapses as the number of sequential steps grows.
+- Hiring: an **AI Agent Engineer** role (Gurugram, on-site, posted around
+  20 Nov 2026) whose interview exercise is to design and implement an agent
+  that handles complex workflows, failure handling, and state management.
+  Frameworks named: LangGraph, LangChain, CrewAI, AutoGen. Also a careers
+  form, "Share your details", that accepts a GitHub or portfolio link.
+- Not inspected: `marketplace.ethara.ai` and `tools.ethara.ai` (login-gated).
+
+Do not claim more about Ethara than this. Do not copy anything proprietary from
+MILO-Bench; every task in this repo is original.
+
+### What mini-MILO is
+A small, open-source **long-horizon coding benchmark plus agent harness**:
+
+1. A toy codebase (**TinyShop**, a FastAPI + SQLite store backend).
+2. A **chain of dependent change requests (CRs)**. Each builds on earlier ones,
+   so later steps punish forgetting or breaking earlier work.
+3. A sandboxed **agent** (LangGraph) that attempts the chain step by step.
+4. **Two-layer scoring**: cumulative automated tests, then an LLM rubric.
+5. A **failure curve** (success rate against step number) per model and
+   strategy, plus one or more **interventions** that change the curve.
+6. A **trajectory viewer**, a README, a demo video, and an X thread.
+
+The three results that make it impressive: a working harness, a measured
+failure curve, and an intervention that measurably changes it.
+
+---
+
+## 2. Resume protocol (do this first, every session)
+
+1. Read this file fully, then `README.md`.
+2. Run `git log --oneline -15` and `git status`.
+3. Check the **file checklist** in section 5 against the real tree. Some Day 2
+   files may be missing (see "Known loose ends").
+4. Run the chain check:
+   ```
+   python src/mini_milo/chains/chain_01/verify_chain.py
+   ```
+   It needs `fastapi`, `httpx`, `pytest` in the active environment. Expected
+   final line: `RESULT: chain is solvable and tests are meaningful`.
+5. Find the first unchecked item in "Current status" (section 4) and continue
+   there. Do not redo finished work.
+6. After finishing a unit of work: update section 4, commit, and say what you
+   changed.
+7. If something is ambiguous or needs a decision from the owner (API keys,
+   model choices, scope cuts), ask. Do not guess silently.
+
+### Working rules
+- **Never edit `environment/tinyshop` in place to make a step work.** It is the
+  pristine starting state. Build solutions in a scratch copy.
+- Do not commit `__pycache__/`, `.pytest_cache/`, or `*.db`.
+- Keep commits small and frequent; the commit history is part of the portfolio.
+- Prefer boring, readable code. Recruiters will read this repo.
+- Cut scope before cutting quality. Never skip the README and demo.
+- The owner is on **Windows** (repo on the Desktop under OneDrive). Keep scripts
+  cross-platform, mind CRLF line endings, and avoid bash-only tooling in
+  anything the owner must run.
+- API cost matters. Develop on a cheap model, run the strong model only for
+  final experiments, cache results, and cap tokens and steps.
+
+---
+
+## 3. Tech stack (decided)
+
+| Layer | Choice |
+|---|---|
+| Language | Python 3.11+ (3.12 used for verification) |
+| Packaging | `uv`, Makefile or simple task runner |
+| Sandbox | Docker, one container per episode, read-only tests mount |
+| Toy app | FastAPI + SQLite (TinyShop) |
+| Layer-1 scoring | `pytest`, cumulative |
+| Layer-2 scoring | LLM judge with a fixed JSON rubric, plus `ruff` and `radon` |
+| Agent | **LangGraph** with a SQLite checkpointer |
+| LLM access | LiteLLM (swap models by string; Anthropic and OpenAI SDKs) |
+| Storage | JSONL trajectories, DuckDB for analysis |
+| Analysis | pandas + matplotlib |
+| Viewer | Streamlit trajectory replay |
+| CI | GitHub Actions |
+
+The root `pyproject.toml` currently declares **no dependencies**. Add what each
+phase needs (`fastapi`, `httpx`, `pytest` now; `langgraph`, `litellm`,
+`docker`, `duckdb`, `pandas`, `matplotlib`, `streamlit`, `ruff`, `radon` later).
+
+---
+
+## 4. Current status
+
+Legend: [x] done, [~] done but needs owner action, [ ] not started.
+
+### Phase 1: environment and chain (Week 1 to 2)
+- [x] **Day 1**: TinyShop base app at `src/mini_milo/environment/tinyshop/`,
+      8 passing tests.
+- [x] **Day 2**: Chain steps **CR-01 to CR-04** authored and verified
+      (spec, hidden tests, reference patch each). Full suite after CR-04 is
+      **94 tests, all passing**.
+- [~] Day 2 files delivered to the owner partly by direct write and partly as
+      `chain_01.zip`. See "Known loose ends".
+- [x] **Day 3**: CR-05 to CR-08 authored and verified. Note: the CR-07 that
+      was on disk was broken (its patch deleted the CR-05 redemption logic and
+      never wired tax into order creation; its tests contradicted each other
+      and the cumulative suite). It was rewritten on 2026-12-18: `tax_region`
+      is now optional with **no tax when absent**, so earlier tests stay
+      valid. CR-08 was completed the same day (spec, regression tests, real
+      refactor patch). Full suite after CR-08: **152 tests, all passing**.
+- [ ] CR-09 to CR-14 (and optional CR-15).
+
+### Phase 2: sandbox and agent
+- [ ] Docker sandbox: reset, apply patch, run tests, read-only tests.
+- [ ] Tools: `read_file`, `write_file`/`apply_patch`, `run_tests`, `git`.
+- [ ] Baseline LangGraph agent running a chain end to end.
+- [ ] Trajectory logging to JSONL.
+- [ ] First failure chart (success against step number).
+
+### Phase 3: scoring and strategies
+- [ ] Layer-2 rubric judge, `ruff`, `radon`.
+- [ ] Anti-cheat checks.
+- [ ] Eval runner with caching (chains x models x seeds).
+- [ ] Strategies B, C, D (section 8).
+
+### Phase 4: analysis and launch
+- [ ] Charts, failure taxonomy, Streamlit viewer.
+- [ ] README with headline chart and one-command quickstart, architecture
+      diagram, limitations.
+- [ ] CI badge, 45 to 60 second demo video, X thread, careers-form submission.
+
+### Known loose ends
+- **Day 2 delivery was interrupted.** A direct write to the owner's machine
+  covered CR-01 fully and CR-02 spec plus tests only. The rest came as
+  `chain_01.zip`. Verify the file checklist in section 5 and unzip over
+  `src/mini_milo/chains/` if anything is missing. Files in the zip are
+  identical to any already present.
+- **Chain length is 14, not 15.** The base app already had product validation
+  and atomic stock handling, so those planned steps were replaced and every
+  later step moved down by one. Decide later whether to add a 15th step.
+- **Known design hazards** for CR-05 to CR-14 are listed in section 7. Read
+  them before authoring any step.
+- Owner experience with Docker and LangGraph, and which LLM API keys or credits
+  are available, are **unknown**. Ask before building the agent.
+
+---
+
+## 5. Repository layout and file checklist
+
+Verify against the real tree. Items not yet created are planned.
+
+```
+mini-milo/
+├── AGENTS.md                          (this file)
+├── README.md
+├── pyproject.toml                     (root; add dependencies as phases need)
+└── src/mini_milo/
+    ├── environment/
+    │   └── tinyshop/                  PRISTINE base app. Never edit in place.
+    │       ├── app/                   main, db, clock, schemas, repositories,
+    │       │   ├── routes/            products, customers, orders
+    │       │   └── services/          orders, pricing
+    │       ├── tests/                 conftest + test_products/orders/customers
+    │       └── pyproject.toml
+    ├── chains/
+    │   └── chain_01/
+    │       ├── CR-01/ .. CR-04/       each: spec.md, tests_hidden/, reference.patch
+    │       ├── chain.yaml             step order and metadata
+    │       ├── verify_chain.py        proves chain is solvable, tests meaningful
+    │       └── README.md
+    ├── sandbox.py / tools.py          planned
+    ├── agent/                         planned (graph.py, state.py, strategies/)
+    ├── scoring/                       planned (tests_layer, rubric_layer, anti_cheat)
+    ├── runner/                        planned (run_eval.py)
+    ├── analysis/                      planned
+    └── viewer/                        planned (Streamlit)
+```
+
+**Day 2 file checklist** (all under `src/mini_milo/chains/chain_01/`):
+- `CR-01/spec.md`, `CR-01/tests_hidden/test_cr01_product_filters.py`,
+  `CR-01/reference.patch`
+- `CR-02/spec.md`, `CR-02/tests_hidden/test_cr02_discount_codes.py`,
+  `CR-02/reference.patch`
+- `CR-03/spec.md`, `CR-03/tests_hidden/test_cr03_code_restrictions.py`,
+  `CR-03/reference.patch`
+- `CR-04/spec.md`, `CR-04/tests_hidden/test_cr04_loyalty_points.py`,
+  `CR-04/reference.patch`
+- `chain.yaml`, `verify_chain.py`, `README.md`
+
+**Day 3 file checklist** (same directory; all present as of 2026-12-18):
+- `CR-05/spec.md`, `CR-05/tests_hidden/test_cr05_points_redemption.py`,
+  `CR-05/reference.patch`
+- `CR-06/spec.md`, `CR-06/tests_hidden/test_cr06_order_cancellation.py`,
+  `CR-06/reference.patch`
+- `CR-07/spec.md`, `CR-07/tests_hidden/test_cr07_tax.py`,
+  `CR-07/reference.patch` (rewritten 2026-12-18; the old one was broken)
+- `CR-08/spec.md`,
+  `CR-08/tests_hidden/test_cr08_refactor_regression.py`,
+  `CR-08/reference.patch`
+- `chain.yaml` lists all 8 steps; `verify_chain.py` understands
+  `kind: refactor` steps (regression net must pass before and after).
+
+**Expected `verify_chain.py` results**
+
+| Step | New tests fail before patch | Full suite after patch |
+|---|---|---|
+| base | n/a | 8 pass |
+| CR-01 | 18 of 20 | 28 pass |
+| CR-02 | 25 of 29 | 57 pass |
+| CR-03 | 19 of 22 | 79 pass |
+| CR-04 | 14 of 15 | 94 pass |
+| CR-05 | 12 of 15 | 109 pass |
+| CR-06 | 11 of 12 | 121 pass |
+| CR-07 | 15 of 16 | 137 pass |
+| CR-08 | 0 of 15 (refactor: all pass before too) | 152 pass |
+
+New tests that pass before a patch are "behaviour unchanged" checks. That is
+expected. CR-08 is a pure refactor (`kind: refactor`): its regression net must
+pass before *and* after, which `verify_chain.py` enforces from `chain.yaml`.
+
+Verified end to end on 2026-12-18: `RESULT: chain is solvable and tests are
+meaningful`.
+
+---
+
+## 6. TinyShop: how it works and its current state
+
+### Architecture
+FastAPI app, layered: **routes -> services -> repositories -> db (SQLite)**.
+Money is **integer cents**. Time comes from an injected clock:
+`app.clock.get_clock` is a FastAPI dependency; routes pass `now` into services.
+Errors: `NotFoundError` -> 404, `ConflictError` -> 409, validation -> 422, all
+as `{"detail": "..."}`.
+
+### Test rules (follow these for every new step)
+1. **Black-box only.** Tests use the HTTP API via `TestClient`, never internal
+   functions, so agents may restructure freely.
+2. **Money in integer cents.** No floats.
+3. **Injected clock.** Tests override `get_clock` with a `FakeClock`
+   (`tests/conftest.py`), starting at `2026-01-15T10:00:00Z`, advanced with
+   `clock.advance(hours=2)`. Never sleep and never call `datetime.now()` in app
+   logic.
+4. **Fresh SQLite DB per test** (`client` fixture).
+5. **Assert specific fields, not whole response dicts**, so later steps can add
+   fields without breaking earlier tests. (Exception: base tests that assert a
+   product or customer dict; those shapes must not change.)
+6. **Specs state rules and worked examples explicitly.** If two reasonable
+   developers could differ, the spec is not finished.
+7. **Cumulative scoring.** Step N passes only if all tests from the base and
+   steps 1..N pass.
+
+### State after CR-08 (what exists now, via reference patches)
+
+Adds on top of the CR-04 state below:
+- `points_to_redeem` on `POST /orders` (CR-05); `points_redeemed` on orders.
+- `POST /orders/{id}/cancel` (CR-06): restores stock, refunds redeemed points,
+  subtracts earned points (floored at 0), refunds the code use.
+- Optional `tax_region` (CR-07) with a seeded `tax_rates` table (standard:
+  general 10%, food 5%, books 0%; luxury: 20% all). Absent `tax_region` means
+  **no tax at all**, so pre-CR-07 orders are byte-identical. Tax base is the
+  pre-tax total prorated per line (remainder on the last line), half-up per
+  line; `total_cents` includes tax; `points_earned` unaffected.
+- CR-08 moved all money maths into `app/services/pricing.py` as pure pipeline
+  stages composed by `price_order(...)`; `orders.py` only orchestrates.
+
+### State after CR-04
+
+Endpoints:
+- `POST /products`, `GET /products` (filters: `active`, `category`,
+  `min_price`, `max_price`; ordered by id), `GET /products/{id}`
+- `POST /customers`, `GET /customers/{id}` (fields: id, email, name,
+  loyalty_points)
+- `POST /orders` (optional `code`), `GET /orders/{id}`
+- `POST /discount-codes`, `GET /discount-codes/{code}`
+
+Order response: `id, customer_id, status ("confirmed"), subtotal_cents,
+discount_cents, total_cents, created_at, discount_code, points_earned, items[]`.
+
+Tables: `products`, `customers`, `orders` (plus `discount_code`,
+`points_earned`), `order_items`, `discount_codes` (`id, code` unique and
+uppercase, `percent_off`, `expires_at` as UTC ISO text, `max_uses`,
+`min_order_cents`, `times_used`).
+
+`create_order` flow today:
+1. Customer exists, else 404.
+2. Each product exists (404) and is active (409).
+3. If `code`: normalise (trim, uppercase), look up (404), then check it is
+   usable (409): expired when `now >= expires_at`, used up when
+   `times_used >= max_uses`, or subtotal below `min_order_cents`.
+4. Stock check (409).
+5. Totals: `discount_cents = (subtotal * percent_off + 50) // 100` on the whole
+   order (round half up); `total = subtotal - discount`.
+6. `points_earned = total_cents // 100`.
+7. One transaction: decrement stock, insert order (status `confirmed`), add
+   loyalty points, consume one code use, insert items; rollback on any error.
+   A rejected order changes nothing.
+
+---
+
+## 7. The chain (14 steps; CR-01 to CR-08 are done)
+
+Each step: one `spec.md`, hidden tests, and a `reference.patch` that applies on
+top of the previous step's result. Mix of feature adds, behaviour changes, one
+pure refactor, and cross-cutting changes. Steps 1 to 4 stay easy so the failure
+curve has room to fall; difficulty rises from CR-06 onwards.
+
+| # | Change request | Status | Main trap |
+|---|---|---|---|
+| CR-01 | Product filters and `GET /products/{id}` | done | inclusive bounds, min > max |
+| CR-02 | Percentage discount codes | done | half-up rounding on whole order |
+| CR-03 | Code expiry, max uses, minimum order | done | injected clock, rejected orders must not consume a use |
+| CR-04 | Loyalty points earned | done | points from post-discount total |
+| CR-05 | Points redemption (`points_to_redeem`) | done | applied after the code; interacts with CR-02 to CR-04 |
+| CR-06 | Order cancellation | done | must undo stock, points, redeemed points, code use |
+| CR-07 | Tax by `tax_region` and category | done | absent `tax_region` = no tax; prorated base, remainder on last line |
+| CR-08 | Refactor: pricing pipeline | done | no behaviour change; regression net must pass before and after |
+| CR-09 | Buy-2-get-1 promotion | todo | applied before codes; slots into the pipeline |
+| CR-10 | Partial refunds | todo | proportional allocation of discount, points, tax |
+| CR-11 | Order status machine (redesigned, see hazards) | todo | must keep earlier tests valid |
+| CR-12 | Stock reservations (redesigned, see hazards) | todo | interacts with stock, cancel, clock |
+| CR-13 | Audit log | todo | hooks every earlier code path |
+| CR-14 | Idempotency key and cursor pagination | todo | retries must not double-apply anything |
+
+These are **drafts**. Refine rules when authoring each spec, and keep every
+rule explicit.
+
+### Design hazards (read before authoring CR-05 onward)
+- **Earlier tests are never edited, so later steps must not contradict them.**
+  Cumulative scoring means a contradicting step would make the chain
+  unsolvable. If a behaviour change is truly needed, add an explicit
+  "supersedes" mechanism in `chain.yaml` and in the scorer, and document it.
+  Otherwise redesign the step to be additive.
+- **CR-11 (status machine).** Do **not** move point earning to a `paid` state;
+  that contradicts CR-04 tests. Keep `confirmed` as the initial status (a base
+  test asserts it). Suggested additive design: `confirmed -> shipped ->
+  delivered`, cancellation only before `shipped`.
+- **CR-12 (reservations).** The base app deducts stock immediately and returns
+  `confirmed`. Do not make orders "pending holds". Suggested design: a separate
+  `POST /reservations` resource with a 15 minute hold (injected clock) that
+  reduces available stock for orders, plus a release of expired holds.
+- **CR-06 (cancellation).** Customer points have `CHECK (loyalty_points >= 0)`.
+  The spec must define what happens when earned points were already spent
+  (e.g. reject with 409, or floor at zero). State it explicitly.
+- **CR-05 and CR-07.** Define precisely which field carries the redemption
+  value and the tax amount, and whether `total_cents` includes them, so that
+  absent-parameter behaviour stays identical to CR-02 to CR-04.
+  *(Resolved: CR-05 redeems via `points_to_redeem` and `total_cents` includes
+  the redemption; CR-07 uses `tax_region`, absent means no tax and unchanged
+  `total_cents`, present means `total_cents` includes tax.)*
+- **CR-08 (refactor).** Black-box tests cannot prove structure. Its hidden tests
+  are a broad regression net (code + points + tax in combinations); structure
+  is judged by the Layer-2 rubric.
+- Prefer adding new endpoints and fields over changing existing ones.
+
+### How to author a new step (checklist)
+1. Build a scratch copy of TinyShop and apply all earlier patches in order.
+2. Write `spec.md`: numbered rules, error codes, response fields, worked
+   examples, and "existing behaviour must keep working".
+3. Write hidden tests **first**. Run them on the previous state; most must fail.
+4. Implement the reference solution in the scratch copy. The whole suite
+   (base + all earlier + new) must pass.
+5. Generate the patch from `app/` only. In a git repo with a `.gitignore` for
+   caches: `git add -A app && git diff --cached -- app > reference.patch`.
+   (New files are missed unless staged first.)
+6. Update `chain.yaml` (test counts, trap) and the `README.md` table.
+7. Run `verify_chain.py`. It must end with the success line.
+8. Update section 4 and the expected-results table in section 5.
+
+Pitfalls already hit: committing `__pycache__` pollutes patches; untracked new
+files are absent from `git diff`; ambiguous ordering of rules creates arguments
+(state the order); whole-dict equality assertions break later steps.
+
+---
+
+## 8. Agent, scoring, and experiments (to build)
+
+### Episode design
+For step N the agent receives: the spec for step N, the current workspace code,
+and the **visible tests** (base and earlier steps, read-only). It never sees
+hidden tests, reference patches, or future specs. Hidden tests for step N are
+copied in only at scoring time and removed afterwards.
+
+The agent continues from **its own** previous work, not the reference solution.
+Workspace is a fresh copy of `environment/tinyshop` per episode, in Docker.
+
+### Agent graph (LangGraph, SQLite checkpointer)
+```
+plan -> act (tool loop) -> run_tests -> decide
+decide: pass      -> checkpoint (git commit) -> next CR
+        fail      -> retry with error feedback (max k)
+        exhausted -> rollback to last checkpoint (strategies B/D) or
+                     continue from current state (baseline A); mark step failed
+```
+Tools: `read_file`, `write_file` or `apply_patch`, `run_tests`, git operations.
+Cap tokens per step and steps per episode.
+
+### Scoring
+- **Layer 1:** cumulative `pytest`. A step passes only if its hidden tests and
+  every earlier test pass (this catches regressions).
+- **Layer 2:** LLM judge returning a fixed JSON rubric with short reasons:
+  did not break earlier features, minimal diff, consistent with architecture,
+  no hardcoded test values. Plus `ruff` and `radon` signals.
+- **Anti-cheat:** tests mounted read-only; detect edits to tests, hardcoded
+  outputs, and skipped tests. Log every incident (a good thread topic).
+
+### Strategies
+| Run | Strategy |
+|---|---|
+| A (baseline) | full conversation history carried forward, no rollback |
+| B | test-gated checkpoints with rollback on failure |
+| C | rolling summary memory between steps |
+| D | B and C combined |
+
+Use 2 to 3 models (one cheap, one strong) and 3 seeds each. Record per run:
+success by step index, steps to first failure, tokens and cost per success,
+and a **failure taxonomy** (regression, forgot context, wrong file, spec
+misread, cheating attempt, tool error, timeout). Store trajectories as JSONL and
+load into DuckDB.
+
+Open design decision to settle early: exactly how a failed step is handled in
+baseline A (continue from the broken state is the current proposal).
+
+Honesty rule: report results as measured. If the curve does not collapse, make
+later tasks harder and rerun, but cap that at two days.
+
+---
+
+## 9. Timeline (about 3 to 4 weeks at ~3 hours a day)
+
+| Week | Goal | Checkpoint |
+|---|---|---|
+| 1 | Environment and an MVP agent | an agent runs a short chain in Docker; first failure chart exists |
+| 2 | Real benchmark | longer chain (to CR-12 or more), Layer-2 rubric, anti-cheat, eval runner, strategy B results |
+| 3 | Experiments and viewer | strategies C and D, charts, failure taxonomy, Streamlit viewer, one evidence-backed headline sentence |
+| 4 | Polish and launch | README, quickstart tested from a clean clone, CI, demo video, X thread, careers form |
+
+Week 1 detail: Day 1 repo and base app (done); Day 2 CR-01 to CR-04 (done);
+Day 3 CR-05 to CR-08; Day 4 sandbox and tools; Day 5 baseline LangGraph agent;
+Day 6 run the early chain with one cheap model, log trajectories, first chart.
+Do not start a week without its previous checkpoint.
+
+**Two-week fallback:** week 1 as written; in week 2 do only the rubric judge,
+strategy B, and a minimal README, then launch. Skip the viewer and strategies C
+and D.
+
+---
+
+## 10. Launch plan
+
+- Lead with a 45 to 60 second demo video (viewer replay plus the failure chart).
+- X thread: hook (the chart and one claim) -> why long chains break agents ->
+  what was built (diagram) -> one surprising finding -> the fix tested with
+  before and after -> GitHub link, crediting Ethara's long-horizon research as
+  inspiration.
+- README must work in one command and state limitations honestly.
+- Tag Ethara only once the repo and README are solid, with a specific
+  reference to their work.
+- Apply through the careers page "Share your details" form with the GitHub
+  link, and send a short email or DM. The role lists 2+ years of experience, so
+  a polished public project is the way to compensate.
+- Ethara is actively hiring, so earlier and good beats later and perfect.
+
+---
+
+## 11. Definition of done for the whole project
+
+- `verify_chain.py` passes for every authored step.
+- An agent can run the whole chain end to end in Docker with one command.
+- Results show a failure curve for at least 2 models and at least 2 strategies,
+  with an honest write-up.
+- Public repo with a clear README, passing CI, architecture diagram, and demo.
+- The X thread is posted and the application is submitted.

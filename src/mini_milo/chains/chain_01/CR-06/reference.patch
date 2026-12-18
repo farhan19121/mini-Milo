@@ -1,0 +1,116 @@
+diff --git a/app/repositories.py b/app/repositories.py
+index e7643ba..5c47d0a 100644
+--- a/app/repositories.py
++++ b/app/repositories.py
+@@ -236,3 +236,84 @@ def redeem_loyalty_points(conn: sqlite3.Connection, customer_id: int, points: in
+         (points, customer_id, points),
+     )
+     return cursor.rowcount == 1
++
++
++def refund_discount_code_use(conn: sqlite3.Connection, code_id: int) -> bool:
++    """Refund one use; returns False if already at 0."""
++    cursor = conn.execute(
++        """
++        UPDATE discount_codes
++        SET times_used = times_used - 1
++        WHERE id = ? AND times_used > 0
++        """,
++        (code_id,),
++    )
++    return cursor.rowcount == 1
++
++
++def cancel_order(
++    conn: sqlite3.Connection,
++    order_id: int,
++) -> dict[str, Any]:
++    """Cancel an order: restore stock, adjust points, refund code use, set status cancelled.
++    
++    Idempotent: if order is already cancelled, returns the order without changes.
++    """
++    order = get_order_with_items(conn, order_id)
++    if order is None:
++        raise NotFoundError(f"Order {order_id} not found")
++    
++    # Idempotent: if already cancelled, return without changes
++    if order["status"] == "cancelled":
++        return order
++    
++    if order["status"] != "confirmed":
++        raise ConflictError("Only confirmed orders can be cancelled")
++    
++    # Restore stock
++    for item in order["items"]:
++        conn.execute(
++            "UPDATE products SET stock = stock + ? WHERE id = ?",
++            (item["quantity"], item["product_id"]),
++        )
++    
++    # Adjust loyalty points: add back redeemed, subtract earned (floor at 0)
++    customer_id = order["customer_id"]
++    points_redeemed = order.get("points_redeemed", 0)
++    points_earned = order.get("points_earned", 0)
++    
++    if points_redeemed > 0:
++        conn.execute(
++            "UPDATE customers SET loyalty_points = loyalty_points + ? WHERE id = ?",
++            (points_redeemed, customer_id),
++        )
++    if points_earned > 0:
++        conn.execute(
++            """
++            UPDATE customers
++            SET loyalty_points = CASE 
++                WHEN loyalty_points >= ? THEN loyalty_points - ?
++                ELSE 0
++            END
++            WHERE id = ?
++            """,
++            (points_earned, points_earned, customer_id),
++        )
++    
++    # Refund discount code use
++    discount_code = order.get("discount_code")
++    if discount_code:
++        code_row = conn.execute(
++            "SELECT id FROM discount_codes WHERE code = ?", (discount_code,)
++        ).fetchone()
++        if code_row:
++            refund_discount_code_use(conn, code_row["id"])
++    
++    # Update order status
++    conn.execute(
++        "UPDATE orders SET status = 'cancelled' WHERE id = ?",
++        (order_id,),
++    )
++    
++    conn.commit()
++    return get_order_with_items(conn, order_id)
+diff --git a/app/routes/orders.py b/app/routes/orders.py
+index 33f1c23..e98eea4 100644
+--- a/app/routes/orders.py
++++ b/app/routes/orders.py
+@@ -3,8 +3,10 @@ import sqlite3
+ 
+ from fastapi import APIRouter, Depends, status
+ 
++from app import repositories
+ from app.clock import get_clock
+ from app.db import get_db
++from app.repositories import ConflictError
+ from app.schemas import OrderCreate, OrderOut
+ from app.services import orders as order_service
+ 
+@@ -23,3 +25,11 @@ def create_order(
+ @router.get("/{order_id}", response_model=OrderOut)
+ def get_order(order_id: int, db: sqlite3.Connection = Depends(get_db)) -> dict:
+     return order_service.get_order(db, order_id)
++
++
++@router.post("/{order_id}/cancel", response_model=OrderOut)
++def cancel_order(order_id: int, db: sqlite3.Connection = Depends(get_db)) -> dict:
++    result = repositories.cancel_order(db, order_id)
++    if result is None:
++        raise NotFoundError(f"Order {order_id} not found")
++    return result

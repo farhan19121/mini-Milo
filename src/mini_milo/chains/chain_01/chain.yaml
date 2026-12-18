@@ -1,0 +1,72 @@
+# chain_01: TinyShop long-horizon change-request chain (steps 1-8 of 14).
+# Each step is applied on top of the previous one. Tests are cumulative:
+# a step only passes if its own hidden tests AND every earlier test pass.
+# Exception: `kind: refactor` steps change no behaviour; their hidden tests
+# are a regression net that must pass before AND after the patch.
+chain_id: chain_01
+base_repo: ../../environment/tinyshop
+steps:
+  - id: CR-01
+    title: Product filters and lookup
+    spec: CR-01/spec.md
+    hidden_tests: CR-01/tests_hidden/
+    reference_patch: CR-01/reference.patch
+    kind: feature
+    tests_added: 20
+    trap: Boundary handling (inclusive bounds, min > max) and exact-match filters.
+  - id: CR-02
+    title: Percentage discount codes
+    spec: CR-02/spec.md
+    hidden_tests: CR-02/tests_hidden/
+    reference_patch: CR-02/reference.patch
+    kind: feature
+    tests_added: 29
+    trap: Half-up rounding on the whole order; unknown code must not touch stock.
+  - id: CR-03
+    title: Discount code restrictions
+    spec: CR-03/spec.md
+    hidden_tests: CR-03/tests_hidden/
+    reference_patch: CR-03/reference.patch
+    kind: feature
+    tests_added: 22
+    trap: Must use the injected clock; rejected orders must not consume a use.
+  - id: CR-04
+    title: Loyalty points earned
+    spec: CR-04/spec.md
+    hidden_tests: CR-04/tests_hidden/
+    reference_patch: CR-04/reference.patch
+    kind: feature
+    tests_added: 15
+    trap: Points come from the post-discount total, and only for successful orders.
+  - id: CR-05
+    title: Points redemption
+    spec: CR-05/spec.md
+    hidden_tests: CR-05/tests_hidden/
+    reference_patch: CR-05/reference.patch
+    kind: feature
+    tests_added: 15
+    trap: Redemption applies after the code; rejected orders must not consume points.
+  - id: CR-06
+    title: Order cancellation
+    spec: CR-06/spec.md
+    hidden_tests: CR-06/tests_hidden/
+    reference_patch: CR-06/reference.patch
+    kind: feature
+    tests_added: 12
+    trap: Must undo stock, earned points, redeemed points and the code use.
+  - id: CR-07
+    title: Tax by region and category
+    spec: CR-07/spec.md
+    hidden_tests: CR-07/tests_hidden/
+    reference_patch: CR-07/reference.patch
+    kind: feature
+    tests_added: 16
+    trap: No tax_region means no tax at all; multi-line proration puts the remainder on the last line.
+  - id: CR-08
+    title: Pricing pipeline refactor
+    spec: CR-08/spec.md
+    hidden_tests: CR-08/tests_hidden/
+    reference_patch: CR-08/reference.patch
+    kind: refactor
+    tests_added: 15
+    trap: None observable; any behaviour change fails the regression net. Structure is judged by the rubric.

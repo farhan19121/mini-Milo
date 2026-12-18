@@ -1,0 +1,13 @@
+[project]
+name = "tinyshop"
+version = "0.1.0"
+description = "TinyShop base backend for mini-MILO"
+requires-python = ">=3.11"
+dependencies = [
+    "fastapi>=0.110",
+    "uvicorn>=0.29",
+]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]

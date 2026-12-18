@@ -1,0 +1,85 @@
+diff --git a/app/repositories.py b/app/repositories.py
+index f538063..e2e3954 100644
+--- a/app/repositories.py
++++ b/app/repositories.py
+@@ -41,8 +41,30 @@ def get_product(conn: sqlite3.Connection, product_id: int) -> dict[str, Any] | N
+     return _row_to_product(row) if row is not None else None
+ 
+ 
+-def list_products(conn: sqlite3.Connection) -> list[dict[str, Any]]:
+-    rows = conn.execute("SELECT * FROM products ORDER BY id").fetchall()
++def list_products(
++    conn: sqlite3.Connection,
++    *,
++    active: bool | None = None,
++    category: str | None = None,
++    min_price: int | None = None,
++    max_price: int | None = None,
++) -> list[dict[str, Any]]:
++    clauses: list[str] = []
++    params: list[Any] = []
++    if active is not None:
++        clauses.append("active = ?")
++        params.append(int(active))
++    if category is not None:
++        clauses.append("category = ?")
++        params.append(category)
++    if min_price is not None:
++        clauses.append("price_cents >= ?")
++        params.append(min_price)
++    if max_price is not None:
++        clauses.append("price_cents <= ?")
++        params.append(max_price)
++    where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
++    rows = conn.execute(f"SELECT * FROM products {where} ORDER BY id", params).fetchall()
+     return [_row_to_product(row) for row in rows]
+ 
+ 
+diff --git a/app/routes/products.py b/app/routes/products.py
+index c17fb8e..46410e9 100644
+--- a/app/routes/products.py
++++ b/app/routes/products.py
+@@ -1,9 +1,10 @@
+ import sqlite3
+ 
+-from fastapi import APIRouter, Depends, status
++from fastapi import APIRouter, Depends, HTTPException, Query, status
+ 
+ from app import repositories
+ from app.db import get_db
++from app.repositories import NotFoundError
+ from app.schemas import ProductCreate, ProductOut
+ 
+ router = APIRouter(prefix="/products", tags=["products"])
+@@ -24,5 +25,29 @@ def create_product(
+ 
+ 
+ @router.get("", response_model=list[ProductOut])
+-def list_products(db: sqlite3.Connection = Depends(get_db)) -> list[dict]:
+-    return repositories.list_products(db)
++def list_products(
++    active: bool | None = None,
++    category: str | None = None,
++    min_price: int | None = Query(default=None, ge=0),
++    max_price: int | None = Query(default=None, ge=0),
++    db: sqlite3.Connection = Depends(get_db),
++) -> list[dict]:
++    if min_price is not None and max_price is not None and min_price > max_price:
++        raise HTTPException(
++            status_code=422, detail="min_price must not be greater than max_price"
++        )
++    return repositories.list_products(
++        db,
++        active=active,
++        category=category,
++        min_price=min_price,
++        max_price=max_price,
++    )
++
++
++@router.get("/{product_id}", response_model=ProductOut)
++def get_product(product_id: int, db: sqlite3.Connection = Depends(get_db)) -> dict:
++    product = repositories.get_product(db, product_id)
++    if product is None:
++        raise NotFoundError(f"Product {product_id} not found")
++    return product

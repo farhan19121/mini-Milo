@@ -1,0 +1,233 @@
+diff --git a/app/services/orders.py b/app/services/orders.py
+index 0214420..991f72d 100644
+--- a/app/services/orders.py
++++ b/app/services/orders.py
+@@ -5,12 +5,7 @@ from typing import Any
+ from app import repositories
+ from app.repositories import ConflictError, NotFoundError
+ from app.schemas import OrderCreate
+-from app.services.pricing import (
+-    OrderTotals,
+-    allocate_prorate,
+-    compute_tax_cents,
+-    compute_totals,
+-)
++from app.services.pricing import price_order
+ 
+ 
+ def _check_code_is_usable(
+@@ -67,66 +62,44 @@ def create_order(
+             now,
+         )
+ 
+-    totals = compute_totals(
+-        [(qty, unit_price) for _, qty, unit_price in line_items],
++    # All money maths lives in the pricing pipeline (pure functions).
++    points_to_redeem = payload.points_to_redeem or 0
++    pricing = price_order(
++        line_totals=[qty * unit_price for _, qty, unit_price in line_items],
++        categories=[products_by_id[product_id]["category"] for product_id, _, _ in line_items],
+         percent_off=discount_code["percent_off"] if discount_code else 0,
++        points_to_redeem=points_to_redeem,
++        tax_region=payload.tax_region,
++        get_tax_rate=lambda region, category: repositories.get_tax_rate(conn, region, category),
+     )
+ 
+-    # Apply points redemption (1 point = 1 cent) on the discounted total
+-    points_to_redeem = payload.points_to_redeem or 0
+-    if points_to_redeem > totals.total_cents:
+-        raise ConflictError("Points exceed order total")
++    # The only redemption check that needs the database: the point balance.
+     if points_to_redeem > 0:
+         customer = repositories.get_customer(conn, payload.customer_id)
+         if customer["loyalty_points"] < points_to_redeem:
+             raise ConflictError("Insufficient loyalty points")
+ 
+-    # One loyalty point per full 100 cents of the final (post-discount, pre-redemption) total.
+-    points_earned = totals.total_cents // 100
+-
+-    # Adjust total for points redemption
+-    totals = OrderTotals(
+-        subtotal_cents=totals.subtotal_cents,
+-        discount_cents=totals.discount_cents,
+-        total_cents=totals.total_cents - points_to_redeem,
+-    )
+-
+-    # Tax is optional: absent tax_region means no tax and an unchanged total.
+-    tax_cents = 0
+-    if payload.tax_region is not None:
+-        line_total_cents = [qty * unit_price for _, qty, unit_price in line_items]
+-        categories = [products_by_id[product_id]["category"] for product_id, _, _ in line_items]
+-        allocations = allocate_prorate(totals.total_cents, line_total_cents)
+-        tax_cents = compute_tax_cents(
+-            allocations,
+-            categories,
+-            payload.tax_region,
+-            lambda region, category: repositories.get_tax_rate(conn, region, category),
+-        )
+-    grand_total_cents = totals.total_cents + tax_cents
+-
+     try:
+         for product_id, total_qty in qty_by_product.items():
+             if not repositories.decrement_product_stock(conn, product_id, total_qty):
+                 raise ConflictError(f"Insufficient stock for product {product_id}")
+ 
+-        points_to_redeem = payload.points_to_redeem or 0
+         order_id = repositories.insert_order(
+             conn,
+             customer_id=payload.customer_id,
+             status="confirmed",
+-            subtotal_cents=totals.subtotal_cents,
+-            discount_cents=totals.discount_cents,
+-            total_cents=grand_total_cents,
++            subtotal_cents=pricing.subtotal_cents,
++            discount_cents=pricing.discount_cents,
++            total_cents=pricing.total_cents,
+             created_at=now.isoformat(),
+             discount_code=discount_code["code"] if discount_code else None,
+-            points_earned=points_earned,
+-            points_redeemed=points_to_redeem,
+-            tax_cents=tax_cents,
++            points_earned=pricing.points_earned,
++            points_redeemed=pricing.points_redeemed,
++            tax_cents=pricing.tax_cents,
+             tax_region=payload.tax_region,
+         )
+-        if points_earned > 0:
+-            repositories.add_loyalty_points(conn, payload.customer_id, points_earned)
++        if pricing.points_earned > 0:
++            repositories.add_loyalty_points(conn, payload.customer_id, pricing.points_earned)
+         if points_to_redeem > 0:
+             if not repositories.redeem_loyalty_points(conn, payload.customer_id, points_to_redeem):
+                 raise ConflictError("Insufficient loyalty points")
+diff --git a/app/services/pricing.py b/app/services/pricing.py
+index f1ab3fd..01d7fb6 100644
+--- a/app/services/pricing.py
++++ b/app/services/pricing.py
+@@ -1,28 +1,39 @@
+ from dataclasses import dataclass
+ 
++from app.repositories import ConflictError
++
+ 
+ @dataclass(frozen=True)
+-class OrderTotals:
++class PriceResult:
++    """Outcome of the full pricing pipeline, in integer cents."""
++
+     subtotal_cents: int
+     discount_cents: int
++    points_redeemed: int
++    points_earned: int
++    tax_cents: int
+     total_cents: int
+ 
+ 
+-def compute_totals(
+-    line_items: list[tuple[int, int]], percent_off: int = 0
+-) -> OrderTotals:
+-    """Compute order totals in integer cents from (quantity, unit_price_cents) pairs.
++# --- Pipeline stages (pure functions, no database access) -------------------
++
++
++def compute_subtotal(line_totals: list[int]) -> int:
++    """Stage 1: sum of quantity * unit_price over all lines."""
++    return sum(line_totals)
+ 
+-    The discount is a percentage of the whole-order subtotal, rounded half up.
+-    """
+-    subtotal_cents = sum(quantity * unit_price_cents for quantity, unit_price_cents in line_items)
+-    discount_cents = (subtotal_cents * percent_off + 50) // 100
+-    total_cents = subtotal_cents - discount_cents
+-    return OrderTotals(
+-        subtotal_cents=subtotal_cents,
+-        discount_cents=discount_cents,
+-        total_cents=total_cents,
+-    )
++
++def apply_discount(subtotal_cents: int, percent_off: int) -> int:
++    """Stage 2: percentage discount on the whole subtotal, rounded half up."""
++    return (subtotal_cents * percent_off + 50) // 100
++
++
++def apply_redemption(discounted_total: int, points_to_redeem: int) -> int:
++    """Stage 3: redeem points (1 point = 1 cent). Raises ConflictError if the
++    redemption exceeds the discounted total. Returns the pre-tax total."""
++    if points_to_redeem > discounted_total:
++        raise ConflictError("Points exceed order total")
++    return discounted_total - points_to_redeem
+ 
+ 
+ def allocate_prorate(total_cents: int, line_totals: list[int]) -> list[int]:
+@@ -42,15 +53,14 @@ def allocate_prorate(total_cents: int, line_totals: list[int]) -> list[int]:
+     return allocations
+ 
+ 
+-def compute_tax_cents(
++def compute_tax(
+     allocations: list[int],
+     categories: list[str],
+     tax_region: str,
+     get_tax_rate,
+ ) -> int:
+-    """Sum per-line tax: rate looked up by (tax_region, category), in basis points.
++    """Stage 4 (last): per-line tax from basis-point rates, rounded half up.
+ 
+-    Each line is rounded half up: (alloc * rate_bp + 5000) // 10000.
+     Unknown region or category yields rate 0, i.e. no tax on that line.
+     """
+     total_tax = 0
+@@ -58,3 +68,53 @@ def compute_tax_cents(
+         rate_bp = get_tax_rate(tax_region, category)
+         total_tax += (alloc * rate_bp + 5000) // 10000
+     return total_tax
++
++
++def apply_tax(
++    pre_tax_total: int,
++    line_totals: list[int],
++    categories: list[str],
++    tax_region: str | None,
++    get_tax_rate,
++) -> int:
++    """Stage 4 wrapper: no tax at all when tax_region is None."""
++    if tax_region is None:
++        return 0
++    allocations = allocate_prorate(pre_tax_total, line_totals)
++    return compute_tax(allocations, categories, tax_region, get_tax_rate)
++
++
++# --- Pipeline entry point ----------------------------------------------------
++
++
++def price_order(
++    *,
++    line_totals: list[int],
++    categories: list[str],
++    percent_off: int = 0,
++    points_to_redeem: int = 0,
++    tax_region: str | None = None,
++    get_tax_rate=None,
++) -> PriceResult:
++    """Run the full pricing pipeline: subtotal -> discount -> redemption -> tax.
++
++    points_earned is one point per full 100 cents of the post-discount,
++    pre-redemption total; tax never affects it.
++    """
++    subtotal_cents = compute_subtotal(line_totals)
++    discount_cents = apply_discount(subtotal_cents, percent_off)
++    discounted_total = subtotal_cents - discount_cents
++
++    points_earned = discounted_total // 100
++    pre_tax_total = apply_redemption(discounted_total, points_to_redeem)
++
++    tax_cents = apply_tax(pre_tax_total, line_totals, categories, tax_region, get_tax_rate)
++
++    return PriceResult(
++        subtotal_cents=subtotal_cents,
++        discount_cents=discount_cents,
++        points_redeemed=points_to_redeem,
++        points_earned=points_earned,
++        tax_cents=tax_cents,
++        total_cents=pre_tax_total + tax_cents,
++    )
