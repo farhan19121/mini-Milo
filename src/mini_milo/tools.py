@@ -11,6 +11,7 @@ dropped straight into an LLM tool schema. Guard rails:
 """
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 
 from mini_milo.sandbox import ExecResult, Sandbox
@@ -79,6 +80,11 @@ class AgentTools:
         return ToolReport(result.ok, _clamp(result.output or f"wrote {rel}"))
 
     def apply_patch(self, patch: str) -> ToolReport:
+        # Same guard rail as write_file: a patch may only touch app/ code.
+        touched = re.findall(r"^diff --git a/(\S+) b/", patch, flags=re.MULTILINE)
+        for path in touched:
+            if not _is_writable(_safe_rel_path(path)):
+                raise ToolError(f"patch touches {path!r}; only {'/'.join(WRITABLE_PREFIXES)} may be modified")
         result = self.sandbox.git_apply(patch)
         return ToolReport(result.ok, _clamp(result.output or "patch applied"))
 

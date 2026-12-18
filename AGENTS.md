@@ -154,8 +154,23 @@ Legend: [x] done, [~] done but needs owner action, [ ] not started.
       replays all 14 reference patches through fresh containers and scores
       cumulatively — **14/14 PASS, 233 tests after CR-14**, matching
       `verify_chain.py` exactly. No API cost used.
-- [ ] Baseline LangGraph agent running a chain end to end.
-- [ ] Trajectory logging to JSONL.
+- [x] Baseline LangGraph agent (2026-12-18): `src/mini_milo/agent/`
+      (state.py, llm.py, graph.py, strategies/baseline_a.py) +
+      `src/mini_milo/runner/run_episode.py`. Graph: plan -> act (tool loop)
+      -> run_tests -> decide; retries k=2, 30 tool calls/attempt, 4000
+      tokens/call, 500k global budget; SQLite checkpointer. Model protocol is
+      one JSON object per turn (reliable for small models). **Stub-model
+      proof: 14/14 steps passed** (`--stub`, zero API cost).
+- [x] LLM access (2026-12-18): NVIDIA NIM via LiteLLM's OpenAI-compatible
+      route (`openai/<nim-model-id>` + `api_base=https://integrate.api.nvidia.com/v1`).
+      Dev model: `nvidia/nemotron-3.5-lightning-30b-a3b` (verified live).
+      Strong-model candidates on the account: `nvidia/nemotron-3-ultra-550b-a55b`,
+      `moonshotai/kimi-k3.1-pro`. Key stays in `NVIDIA_API_KEY` env only.
+      (NB: `google/gemma-3-4b-it` is listed but its chat endpoint 404s — do
+      not use.)
+- [x] Trajectory logging to JSONL (2026-12-18): `agent/trajectory.py`,
+      one event per LLM call / tool call / decision / score; runs land in
+      `runs/` (gitignored).
 - [ ] First failure chart (success against step number).
 
 ### Phase 3: scoring and strategies
