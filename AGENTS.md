@@ -142,8 +142,18 @@ Legend: [x] done, [~] done but needs owner action, [ ] not started.
       cursor pagination that only activates with `limit`.
 
 ### Phase 2: sandbox and agent
-- [ ] Docker sandbox: reset, apply patch, run tests, read-only tests.
-- [ ] Tools: `read_file`, `write_file`/`apply_patch`, `run_tests`, `git`.
+- [x] Docker sandbox (2026-12-18): `src/mini_milo/sandbox.py` +
+      `src/mini_milo/sandbox/Dockerfile`. One container per episode from the
+      pristine image; hidden tests copied in only at scoring time and
+      checksum-verified afterwards (tamper detection); Windows-proofed
+      (PATH self-heal, UTF-8, LF-preserving stdin).
+- [x] Tools (2026-12-18): `src/mini_milo/tools.py` — `read_file`,
+      `write_file`, `apply_patch`, `run_tests`, git checkpoint/rollback;
+      writes restricted to `app/`, path traversal rejected, output capped.
+- [x] Sandbox dry run (2026-12-18): `src/mini_milo/sandbox/dry_run.py`
+      replays all 14 reference patches through fresh containers and scores
+      cumulatively — **14/14 PASS, 233 tests after CR-14**, matching
+      `verify_chain.py` exactly. No API cost used.
 - [ ] Baseline LangGraph agent running a chain end to end.
 - [ ] Trajectory logging to JSONL.
 - [ ] First failure chart (success against step number).
@@ -172,8 +182,11 @@ Legend: [x] done, [~] done but needs owner action, [ ] not started.
   15th step.
 - **Known design hazards** for CR-05 to CR-14 are listed in section 7. Read
   them before authoring any step.
-- Owner experience with Docker and LangGraph, and which LLM API keys or credits
-  are available, are **unknown**. Ask before building the agent.
+- Owner environment (answered 2026-12-18): Docker Desktop now installed and
+  verified (engine 29.10.2, WSL 3.0.5). LLM access is **NVIDIA NIM**
+  (OpenAI-compatible, `https://integrate.api.nvidia.com/v1`) — wire it into
+  LiteLLM as an OpenAI-style endpoint; develop on a cheap NIM model. LangGraph
+  experience still unknown; keep the agent simple and readable.
 
 ---
 
