@@ -1,0 +1,225 @@
+diff --git a/app/db.py b/app/db.py
+index 87f6633..aa7a3c5 100644
+--- a/app/db.py
++++ b/app/db.py
+@@ -37,6 +37,15 @@ CREATE TABLE IF NOT EXISTS orders (
+     refunded_cents INTEGER NOT NULL DEFAULT 0 CHECK (refunded_cents >= 0)
+ );
+ 
++CREATE TABLE IF NOT EXISTS reservations (
++    id INTEGER PRIMARY KEY AUTOINCREMENT,
++    product_id INTEGER NOT NULL REFERENCES products(id),
++    quantity INTEGER NOT NULL CHECK (quantity > 0),
++    created_at TEXT NOT NULL,
++    expires_at TEXT NOT NULL,
++    status TEXT NOT NULL DEFAULT 'held'
++);
++
+ CREATE TABLE IF NOT EXISTS order_refunds (
+     id INTEGER PRIMARY KEY AUTOINCREMENT,
+     order_id INTEGER NOT NULL REFERENCES orders(id),
+diff --git a/app/main.py b/app/main.py
+index 892686c..392d53d 100644
+--- a/app/main.py
++++ b/app/main.py
+@@ -3,7 +3,7 @@ from fastapi.responses import JSONResponse
+ 
+ from app.db import init_db
+ from app.repositories import ConflictError, NotFoundError
+-from app.routes import customers, discount_codes, orders, products, promotions
++from app.routes import customers, discount_codes, orders, products, promotions, reservations
+ 
+ 
+ def create_app(db_path: str | None = None) -> FastAPI:
+@@ -30,6 +30,7 @@ def create_app(db_path: str | None = None) -> FastAPI:
+     app.include_router(orders.router)
+     app.include_router(discount_codes.router)
+     app.include_router(promotions.router)
++    app.include_router(reservations.router)
+     return app
+ 
+ 
+diff --git a/app/repositories.py b/app/repositories.py
+index dd98ed4..b0f0a0f 100644
+--- a/app/repositories.py
++++ b/app/repositories.py
+@@ -1,6 +1,9 @@
++from datetime import datetime, timedelta
+ import sqlite3
+ from typing import Any
+ 
++RESERVATION_HOLD = timedelta(minutes=15)
++
+ 
+ class NotFoundError(Exception):
+     """Raised when a requested entity does not exist."""
+@@ -353,6 +356,78 @@ def create_promotion(
+     return dict(row)
+ 
+ 
++def create_reservation(
++    conn: sqlite3.Connection, *, product_id: int, quantity: int, now: datetime
++) -> dict[str, Any]:
++    """Hold stock for 15 minutes: deduct immediately, restore on release/expiry."""
++    product = get_product(conn, product_id)
++    if product is None:
++        raise NotFoundError(f"Product {product_id} not found")
++    if quantity > product["stock"]:
++        raise ConflictError(f"Insufficient stock for product {product_id}")
++
++    expires_at = (now + RESERVATION_HOLD).isoformat()
++    conn.execute(
++        "UPDATE products SET stock = stock - ? WHERE id = ?", (quantity, product_id)
++    )
++    cursor = conn.execute(
++        """
++        INSERT INTO reservations (product_id, quantity, created_at, expires_at, status)
++        VALUES (?, ?, ?, ?, 'held')
++        """,
++        (product_id, quantity, now.isoformat(), expires_at),
++    )
++    conn.commit()
++    return get_reservation(conn, cursor.lastrowid)
++
++
++def get_reservation(conn: sqlite3.Connection, reservation_id: int) -> dict[str, Any] | None:
++    row = conn.execute(
++        "SELECT * FROM reservations WHERE id = ?", (reservation_id,)
++    ).fetchone()
++    return dict(row) if row is not None else None
++
++
++def expire_held_reservations(conn: sqlite3.Connection, now: datetime) -> None:
++    """Lazily expire holds whose expires_at has passed, restoring their stock."""
++    rows = conn.execute("SELECT * FROM reservations WHERE status = 'held'").fetchall()
++    changed = False
++    for row in rows:
++        if datetime.fromisoformat(row["expires_at"]) <= now:
++            conn.execute(
++                "UPDATE products SET stock = stock + ? WHERE id = ?",
++                (row["quantity"], row["product_id"]),
++            )
++            conn.execute(
++                "UPDATE reservations SET status = 'expired' WHERE id = ?", (row["id"],)
++            )
++            changed = True
++    if changed:
++        conn.commit()
++
++
++def release_reservation(
++    conn: sqlite3.Connection, reservation_id: int, now: datetime
++) -> dict[str, Any]:
++    """Release a held reservation; already released/expired ones raise ConflictError."""
++    expire_held_reservations(conn, now)
++    reservation = get_reservation(conn, reservation_id)
++    if reservation is None:
++        raise NotFoundError(f"Reservation {reservation_id} not found")
++    if reservation["status"] != "held":
++        raise ConflictError("Reservation is no longer held")
++
++    conn.execute(
++        "UPDATE products SET stock = stock + ? WHERE id = ?",
++        (reservation["quantity"], reservation["product_id"]),
++    )
++    conn.execute(
++        "UPDATE reservations SET status = 'released' WHERE id = ?", (reservation_id,)
++    )
++    conn.commit()
++    return get_reservation(conn, reservation_id)
++
++
+ def promotion_covers(conn: sqlite3.Connection, product_id: int, category: str) -> bool:
+     """True if any promotion targets this product directly or by category."""
+     row = conn.execute(
+diff --git a/app/routes/reservations.py b/app/routes/reservations.py
+new file mode 100644
+index 0000000..27513a5
+--- /dev/null
++++ b/app/routes/reservations.py
+@@ -0,0 +1,46 @@
++from datetime import datetime
++import sqlite3
++
++from fastapi import APIRouter, Depends, status
++
++from app import repositories
++from app.clock import get_clock
++from app.db import get_db
++from app.repositories import NotFoundError
++from app.schemas import ReservationCreate, ReservationOut
++
++router = APIRouter(prefix="/reservations", tags=["reservations"])
++
++
++@router.post("", response_model=ReservationOut, status_code=status.HTTP_201_CREATED)
++def create_reservation(
++    payload: ReservationCreate,
++    db: sqlite3.Connection = Depends(get_db),
++    now: datetime = Depends(get_clock),
++) -> dict:
++    repositories.expire_held_reservations(db, now)
++    return repositories.create_reservation(
++        db, product_id=payload.product_id, quantity=payload.quantity, now=now
++    )
++
++
++@router.get("/{reservation_id}", response_model=ReservationOut)
++def get_reservation(
++    reservation_id: int,
++    db: sqlite3.Connection = Depends(get_db),
++    now: datetime = Depends(get_clock),
++) -> dict:
++    repositories.expire_held_reservations(db, now)
++    reservation = repositories.get_reservation(db, reservation_id)
++    if reservation is None:
++        raise NotFoundError(f"Reservation {reservation_id} not found")
++    return reservation
++
++
++@router.post("/{reservation_id}/release", response_model=ReservationOut)
++def release_reservation(
++    reservation_id: int,
++    db: sqlite3.Connection = Depends(get_db),
++    now: datetime = Depends(get_clock),
++) -> dict:
++    return repositories.release_reservation(db, reservation_id, now)
+diff --git a/app/schemas.py b/app/schemas.py
+index 26da29f..47ef386 100644
+--- a/app/schemas.py
++++ b/app/schemas.py
+@@ -90,6 +90,20 @@ class RefundCreate(BaseModel):
+     quantity: int = Field(ge=1)
+ 
+ 
++class ReservationCreate(BaseModel):
++    product_id: int = Field(gt=0)
++    quantity: int = Field(ge=1)
++
++
++class ReservationOut(BaseModel):
++    id: int
++    product_id: int
++    quantity: int
++    created_at: datetime
++    expires_at: datetime
++    status: str
++
++
+ class PromotionCreate(BaseModel):
+     kind: str
+     product_id: int | None = Field(default=None, gt=0)
+diff --git a/app/services/orders.py b/app/services/orders.py
+index c194734..46846f6 100644
+--- a/app/services/orders.py
++++ b/app/services/orders.py
+@@ -30,6 +30,9 @@ def create_order(
+     if repositories.get_customer(conn, payload.customer_id) is None:
+         raise NotFoundError(f"Customer {payload.customer_id} not found")
+ 
++    # Expired holds free their stock before we check availability.
++    repositories.expire_held_reservations(conn, now)
++
+     products_by_id: dict[int, dict[str, Any]] = {}
+     qty_by_product: dict[int, int] = {}
+     line_items: list[tuple[int, int, int]] = []

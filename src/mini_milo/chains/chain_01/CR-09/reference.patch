@@ -1,0 +1,304 @@
+diff --git a/app/db.py b/app/db.py
+index aed666c..439677f 100644
+--- a/app/db.py
++++ b/app/db.py
+@@ -32,7 +32,16 @@ CREATE TABLE IF NOT EXISTS orders (
+     points_earned INTEGER NOT NULL DEFAULT 0 CHECK (points_earned >= 0),
+     points_redeemed INTEGER NOT NULL DEFAULT 0 CHECK (points_redeemed >= 0),
+     tax_cents INTEGER NOT NULL DEFAULT 0 CHECK (tax_cents >= 0),
+-    tax_region TEXT
++    tax_region TEXT,
++    promotion_discount_cents INTEGER NOT NULL DEFAULT 0 CHECK (promotion_discount_cents >= 0)
++);
++
++CREATE TABLE IF NOT EXISTS promotions (
++    id INTEGER PRIMARY KEY AUTOINCREMENT,
++    kind TEXT NOT NULL,
++    product_id INTEGER REFERENCES products(id),
++    category TEXT,
++    CHECK (product_id IS NOT NULL OR category IS NOT NULL)
+ );
+ 
+ CREATE TABLE IF NOT EXISTS discount_codes (
+diff --git a/app/main.py b/app/main.py
+index 0a9b25b..892686c 100644
+--- a/app/main.py
++++ b/app/main.py
+@@ -3,7 +3,7 @@ from fastapi.responses import JSONResponse
+ 
+ from app.db import init_db
+ from app.repositories import ConflictError, NotFoundError
+-from app.routes import customers, discount_codes, orders, products
++from app.routes import customers, discount_codes, orders, products, promotions
+ 
+ 
+ def create_app(db_path: str | None = None) -> FastAPI:
+@@ -29,6 +29,7 @@ def create_app(db_path: str | None = None) -> FastAPI:
+     app.include_router(customers.router)
+     app.include_router(orders.router)
+     app.include_router(discount_codes.router)
++    app.include_router(promotions.router)
+     return app
+ 
+ 
+diff --git a/app/repositories.py b/app/repositories.py
+index d38c907..dd98ed4 100644
+--- a/app/repositories.py
++++ b/app/repositories.py
+@@ -116,15 +116,16 @@ def insert_order(
+     points_redeemed: int = 0,
+     tax_cents: int = 0,
+     tax_region: str | None = None,
++    promotion_discount_cents: int = 0,
+ ) -> int:
+     cursor = conn.execute(
+         """
+         INSERT INTO orders (
+             customer_id, status, subtotal_cents, discount_cents, total_cents,
+             created_at, discount_code, points_earned, points_redeemed,
+-            tax_cents, tax_region
++            tax_cents, tax_region, promotion_discount_cents
+         )
+-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
++        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         """,
+         (
+             customer_id,
+@@ -138,6 +139,7 @@ def insert_order(
+             points_redeemed,
+             tax_cents,
+             tax_region,
++            promotion_discount_cents,
+         ),
+     )
+     assert cursor.lastrowid is not None
+@@ -331,3 +333,34 @@ def get_tax_rate(conn: sqlite3.Connection, region: str, category: str) -> int:
+         (region, category),
+     ).fetchone()
+     return row["rate_basis_points"] if row is not None else 0
++
++
++def create_promotion(
++    conn: sqlite3.Connection,
++    *,
++    kind: str,
++    product_id: int | None = None,
++    category: str | None = None,
++) -> dict[str, Any]:
++    cursor = conn.execute(
++        "INSERT INTO promotions (kind, product_id, category) VALUES (?, ?, ?)",
++        (kind, product_id, category),
++    )
++    conn.commit()
++    row = conn.execute(
++        "SELECT * FROM promotions WHERE id = ?", (cursor.lastrowid,)
++    ).fetchone()
++    return dict(row)
++
++
++def promotion_covers(conn: sqlite3.Connection, product_id: int, category: str) -> bool:
++    """True if any promotion targets this product directly or by category."""
++    row = conn.execute(
++        """
++        SELECT 1 FROM promotions
++        WHERE product_id = ? OR (category IS NOT NULL AND category = ?)
++        LIMIT 1
++        """,
++        (product_id, category),
++    ).fetchone()
++    return row is not None
+diff --git a/app/routes/promotions.py b/app/routes/promotions.py
+new file mode 100644
+index 0000000..12bc529
+--- /dev/null
++++ b/app/routes/promotions.py
+@@ -0,0 +1,24 @@
++import sqlite3
++
++from fastapi import APIRouter, Depends, status
++
++from app import repositories
++from app.db import get_db
++from app.repositories import NotFoundError
++from app.schemas import PromotionCreate, PromotionOut
++
++router = APIRouter(prefix="/promotions", tags=["promotions"])
++
++
++@router.post("", response_model=PromotionOut, status_code=status.HTTP_201_CREATED)
++def create_promotion(
++    payload: PromotionCreate, db: sqlite3.Connection = Depends(get_db)
++) -> dict:
++    if payload.product_id is not None and repositories.get_product(db, payload.product_id) is None:
++        raise NotFoundError(f"Product {payload.product_id} not found")
++    return repositories.create_promotion(
++        db,
++        kind=payload.kind,
++        product_id=payload.product_id,
++        category=payload.category,
++    )
+diff --git a/app/schemas.py b/app/schemas.py
+index 1b4dd1e..fb8e435 100644
+--- a/app/schemas.py
++++ b/app/schemas.py
+@@ -1,5 +1,5 @@
+ from datetime import datetime
+-from pydantic import BaseModel, Field, field_validator
++from pydantic import BaseModel, Field, model_validator, field_validator
+ 
+ 
+ class ProductCreate(BaseModel):
+@@ -80,9 +80,31 @@ class OrderOut(BaseModel):
+     points_redeemed: int = 0
+     tax_cents: int = 0
+     tax_region: str | None = None
++    promotion_discount_cents: int = 0
+     items: list[OrderItemOut]
+ 
+ 
++class PromotionCreate(BaseModel):
++    kind: str
++    product_id: int | None = Field(default=None, gt=0)
++    category: str | None = Field(default=None, min_length=1)
++
++    @model_validator(mode="after")
++    def _validate_target(self) -> "PromotionCreate":
++        if self.kind != "buy_2_get_1_free":
++            raise ValueError("kind must be 'buy_2_get_1_free'")
++        if (self.product_id is None) == (self.category is None):
++            raise ValueError("exactly one of product_id / category is required")
++        return self
++
++
++class PromotionOut(BaseModel):
++    id: int
++    kind: str
++    product_id: int | None = None
++    category: str | None = None
++
++
+ class DiscountCodeCreate(BaseModel):
+     code: str
+     percent_off: int = Field(ge=1, le=100)
+diff --git a/app/services/orders.py b/app/services/orders.py
+index 991f72d..5c4aac3 100644
+--- a/app/services/orders.py
++++ b/app/services/orders.py
+@@ -63,10 +63,22 @@ def create_order(
+         )
+ 
+     # All money maths lives in the pricing pipeline (pure functions).
++    # Promotions are evaluated on per-product aggregated quantities.
+     points_to_redeem = payload.points_to_redeem or 0
++    promo_lines = [
++        (
++            total_qty,
++            products_by_id[product_id]["price_cents"],
++            repositories.promotion_covers(
++                conn, product_id, products_by_id[product_id]["category"]
++            ),
++        )
++        for product_id, total_qty in qty_by_product.items()
++    ]
+     pricing = price_order(
+         line_totals=[qty * unit_price for _, qty, unit_price in line_items],
+         categories=[products_by_id[product_id]["category"] for product_id, _, _ in line_items],
++        promo_lines=promo_lines,
+         percent_off=discount_code["percent_off"] if discount_code else 0,
+         points_to_redeem=points_to_redeem,
+         tax_region=payload.tax_region,
+@@ -97,6 +109,7 @@ def create_order(
+             points_redeemed=pricing.points_redeemed,
+             tax_cents=pricing.tax_cents,
+             tax_region=payload.tax_region,
++            promotion_discount_cents=pricing.promotion_discount_cents,
+         )
+         if pricing.points_earned > 0:
+             repositories.add_loyalty_points(conn, payload.customer_id, pricing.points_earned)
+diff --git a/app/services/pricing.py b/app/services/pricing.py
+index 01d7fb6..d6fc04c 100644
+--- a/app/services/pricing.py
++++ b/app/services/pricing.py
+@@ -8,6 +8,7 @@ class PriceResult:
+     """Outcome of the full pricing pipeline, in integer cents."""
+ 
+     subtotal_cents: int
++    promotion_discount_cents: int
+     discount_cents: int
+     points_redeemed: int
+     points_earned: int
+@@ -23,13 +24,24 @@ def compute_subtotal(line_totals: list[int]) -> int:
+     return sum(line_totals)
+ 
+ 
+-def apply_discount(subtotal_cents: int, percent_off: int) -> int:
+-    """Stage 2: percentage discount on the whole subtotal, rounded half up."""
+-    return (subtotal_cents * percent_off + 50) // 100
++def apply_promotion(promo_lines: list[tuple[int, int, bool]]) -> int:
++    """Stage 2: buy-2-get-1-free. Each (quantity, unit_price, eligible) triple
++    contributes (quantity // 3) free units at unit price for eligible products.
++    Quantities must already be aggregated per product."""
++    total = 0
++    for quantity, unit_price, eligible in promo_lines:
++        if eligible:
++            total += (quantity // 3) * unit_price
++    return total
++
++
++def apply_discount(base_cents: int, percent_off: int) -> int:
++    """Stage 3: percentage discount on the post-promotion subtotal, half up."""
++    return (base_cents * percent_off + 50) // 100
+ 
+ 
+ def apply_redemption(discounted_total: int, points_to_redeem: int) -> int:
+-    """Stage 3: redeem points (1 point = 1 cent). Raises ConflictError if the
++    """Stage 4: redeem points (1 point = 1 cent). Raises ConflictError if the
+     redemption exceeds the discounted total. Returns the pre-tax total."""
+     if points_to_redeem > discounted_total:
+         raise ConflictError("Points exceed order total")
+@@ -59,7 +71,7 @@ def compute_tax(
+     tax_region: str,
+     get_tax_rate,
+ ) -> int:
+-    """Stage 4 (last): per-line tax from basis-point rates, rounded half up.
++    """Stage 5 (last): per-line tax from basis-point rates, rounded half up.
+ 
+     Unknown region or category yields rate 0, i.e. no tax on that line.
+     """
+@@ -91,19 +103,23 @@ def price_order(
+     *,
+     line_totals: list[int],
+     categories: list[str],
++    promo_lines: list[tuple[int, int, bool]] | None = None,
+     percent_off: int = 0,
+     points_to_redeem: int = 0,
+     tax_region: str | None = None,
+     get_tax_rate=None,
+ ) -> PriceResult:
+-    """Run the full pricing pipeline: subtotal -> discount -> redemption -> tax.
++    """Run the full pricing pipeline:
++    subtotal -> promotion -> discount -> redemption -> tax.
+ 
+-    points_earned is one point per full 100 cents of the post-discount,
+-    pre-redemption total; tax never affects it.
++    points_earned is one point per full 100 cents of the post-promotion,
++    post-discount, pre-redemption total; tax never affects it.
+     """
+     subtotal_cents = compute_subtotal(line_totals)
+-    discount_cents = apply_discount(subtotal_cents, percent_off)
+-    discounted_total = subtotal_cents - discount_cents
++    promotion_discount_cents = apply_promotion(promo_lines or [])
++    post_promotion_cents = subtotal_cents - promotion_discount_cents
++    discount_cents = apply_discount(post_promotion_cents, percent_off)
++    discounted_total = post_promotion_cents - discount_cents
+ 
+     points_earned = discounted_total // 100
+     pre_tax_total = apply_redemption(discounted_total, points_to_redeem)
+@@ -112,6 +128,7 @@ def price_order(
+ 
+     return PriceResult(
+         subtotal_cents=subtotal_cents,
++        promotion_discount_cents=promotion_discount_cents,
+         discount_cents=discount_cents,
+         points_redeemed=points_to_redeem,
+         points_earned=points_earned,

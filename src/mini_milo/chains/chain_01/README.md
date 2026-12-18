@@ -1,6 +1,6 @@
 # chain_01: TinyShop change-request chain
 
-Steps 1-8 of the 14-step chain. Each step is one "job" for the agent.
+All 14 steps. Each step is one "job" for the agent.
 
 ```
 CR-XX/
@@ -21,8 +21,14 @@ verify_chain.py    proves the chain is solvable and the tests are meaningful
 | CR-06 | Order cancellation              | 12    |
 | CR-07 | Tax by region and category      | 16    |
 | CR-08 | Pricing pipeline refactor       | 15    |
+| CR-09 | Buy-2-get-1 promotions          | 15    |
+| CR-10 | Partial refunds                 | 14    |
+| CR-11 | Order status machine            | 11    |
+| CR-12 | Stock reservations              | 15    |
+| CR-13 | Audit log                       | 12    |
+| CR-14 | Idempotency + cursor pagination | 14    |
 
-The base app already has 8 tests, so the full suite after CR-08 is 152.
+The base app already has 8 tests, so the full suite after CR-14 is 233.
 
 CR-08 is a pure refactor (`kind: refactor` in `chain.yaml`): its tests are a
 regression net that must pass before *and* after the patch, and the

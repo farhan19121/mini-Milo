@@ -132,7 +132,14 @@ Legend: [x] done, [~] done but needs owner action, [ ] not started.
       is now optional with **no tax when absent**, so earlier tests stay
       valid. CR-08 was completed the same day (spec, regression tests, real
       refactor patch). Full suite after CR-08: **152 tests, all passing**.
-- [ ] CR-09 to CR-14 (and optional CR-15).
+- [x] **CR-09 to CR-14** authored and verified (2026-12-18). Full suite after
+      CR-14: **233 tests, all passing**; `verify_chain.py` green for all 14
+      steps. Owner decision (2026-12-18): **no CR-15** — the chain stays at 14
+      steps. Highlights: CR-09 promotions are opt-in (a `POST /promotions`
+      resource) so orders without promotions stay byte-identical; CR-12
+      reservations deduct stock immediately with lazy expiry; CR-13 audit log
+      writes in-transaction; CR-14 adds `Idempotency-Key` replays (200) and
+      cursor pagination that only activates with `limit`.
 
 ### Phase 2: sandbox and agent
 - [ ] Docker sandbox: reset, apply patch, run tests, read-only tests.
@@ -159,9 +166,10 @@ Legend: [x] done, [~] done but needs owner action, [ ] not started.
   `chain_01.zip`. Verify the file checklist in section 5 and unzip over
   `src/mini_milo/chains/` if anything is missing. Files in the zip are
   identical to any already present.
-- **Chain length is 14, not 15.** The base app already had product validation
+- **Chain length is 14, final.** The base app already had product validation
   and atomic stock handling, so those planned steps were replaced and every
-  later step moved down by one. Decide later whether to add a 15th step.
+  later step moved down by one. Owner decided (2026-12-18) **not** to add a
+  15th step.
 - **Known design hazards** for CR-05 to CR-14 are listed in section 7. Read
   them before authoring any step.
 - Owner experience with Docker and LangGraph, and which LLM API keys or credits
@@ -237,13 +245,19 @@ mini-milo/
 | CR-06 | 11 of 12 | 121 pass |
 | CR-07 | 15 of 16 | 137 pass |
 | CR-08 | 0 of 15 (refactor: all pass before too) | 152 pass |
+| CR-09 | 13 of 15 | 167 pass |
+| CR-10 | 12 of 14 | 181 pass |
+| CR-11 | 8 of 11 | 192 pass |
+| CR-12 | 12 of 15 | 207 pass |
+| CR-13 | 10 of 12 | 219 pass |
+| CR-14 | 10 of 14 | 233 pass |
 
 New tests that pass before a patch are "behaviour unchanged" checks. That is
 expected. CR-08 is a pure refactor (`kind: refactor`): its regression net must
 pass before *and* after, which `verify_chain.py` enforces from `chain.yaml`.
 
-Verified end to end on 2026-12-18: `RESULT: chain is solvable and tests are
-meaningful`.
+Verified end to end on 2026-12-18 for all 14 steps: `RESULT: chain is
+solvable and tests are meaningful` (233 tests after CR-14).
 
 ---
 
@@ -273,7 +287,30 @@ as `{"detail": "..."}`.
 7. **Cumulative scoring.** Step N passes only if all tests from the base and
    steps 1..N pass.
 
-### State after CR-08 (what exists now, via reference patches)
+### State after CR-14 (what exists now, via reference patches)
+
+Adds on top of the CR-08 state:
+- `POST /promotions` (CR-09): `buy_2_get_1_free` targeting a product or a
+  category; orders aggregate quantities per product; promotion applies before
+  the code percentage; new `promotion_discount_cents` field.
+- `POST /orders/{id}/refund` (CR-10): partial refunds,
+  `floor(total * line / subtotal)`, cumulative `refunded_cents`, recorded in
+  `order_refunds`; money-only (no stock/points/code effects).
+- `POST /orders/{id}/ship` and `/deliver` (CR-11): additive
+  confirmed -> shipped -> delivered machine; cancel remains confirmed-only.
+- `POST /reservations`, `GET /reservations/{id}`,
+  `POST /reservations/{id}/release` (CR-12): 15-minute holds that deduct
+  stock immediately; lazy expiry (at most once) triggered by reservation
+  endpoints and order creation, using the injected clock.
+- `GET /audit-log` (CR-13): system-written, in-transaction entries for
+  order created/cancelled/refunded and reservation created/released/expired;
+  read-only, filterable by `entity_type`/`entity_id`.
+- `Idempotency-Key` header on `POST /orders` (CR-14): replay with same
+  fingerprint returns the original order with 200; different fingerprint 409;
+  failed requests do not consume the key. `GET /products?limit=&cursor=`
+  returns `{"items", "next_cursor"}` only when `limit` is present.
+
+### State after CR-08
 
 Adds on top of the CR-04 state below:
 - `points_to_redeem` on `POST /orders` (CR-05); `points_redeemed` on orders.
@@ -321,7 +358,7 @@ uppercase, `percent_off`, `expires_at` as UTC ISO text, `max_uses`,
 
 ---
 
-## 7. The chain (14 steps; CR-01 to CR-08 are done)
+## 7. The chain (14 steps; all done and verified)
 
 Each step: one `spec.md`, hidden tests, and a `reference.patch` that applies on
 top of the previous step's result. Mix of feature adds, behaviour changes, one
@@ -338,15 +375,14 @@ curve has room to fall; difficulty rises from CR-06 onwards.
 | CR-06 | Order cancellation | done | must undo stock, points, redeemed points, code use |
 | CR-07 | Tax by `tax_region` and category | done | absent `tax_region` = no tax; prorated base, remainder on last line |
 | CR-08 | Refactor: pricing pipeline | done | no behaviour change; regression net must pass before and after |
-| CR-09 | Buy-2-get-1 promotion | todo | applied before codes; slots into the pipeline |
-| CR-10 | Partial refunds | todo | proportional allocation of discount, points, tax |
-| CR-11 | Order status machine (redesigned, see hazards) | todo | must keep earlier tests valid |
-| CR-12 | Stock reservations (redesigned, see hazards) | todo | interacts with stock, cancel, clock |
-| CR-13 | Audit log | todo | hooks every earlier code path |
-| CR-14 | Idempotency key and cursor pagination | todo | retries must not double-apply anything |
+| CR-09 | Buy-2-get-1 promotion (`POST /promotions`) | done | opt-in resource; applies before codes; q//3 free units per product |
+| CR-10 | Partial refunds | done | refund = floor(total * line / subtotal); cumulative; money-only |
+| CR-11 | Order status machine (confirmed -> shipped -> delivered) | done | additive; transitions not idempotent; cancel stays confirmed-only |
+| CR-12 | Stock reservations (15-minute holds) | done | holds deduct stock immediately; lazy expiry via injected clock |
+| CR-13 | Audit log (`GET /audit-log`) | done | in-transaction writes; rejected ops log nothing |
+| CR-14 | Idempotency key + cursor pagination | done | failed requests don't consume a key; replay = 200; pagination only with `limit` |
 
-These are **drafts**. Refine rules when authoring each spec, and keep every
-rule explicit.
+All specs are final. Every rule is stated explicitly with worked examples.
 
 ### Design hazards (read before authoring CR-05 onward)
 - **Earlier tests are never edited, so later steps must not contradict them.**

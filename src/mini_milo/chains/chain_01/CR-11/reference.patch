@@ -1,0 +1,64 @@
+diff --git a/app/routes/orders.py b/app/routes/orders.py
+index a0d5832..a35139c 100644
+--- a/app/routes/orders.py
++++ b/app/routes/orders.py
+@@ -27,6 +27,16 @@ def get_order(order_id: int, db: sqlite3.Connection = Depends(get_db)) -> dict:
+     return order_service.get_order(db, order_id)
+ 
+ 
++@router.post("/{order_id}/ship", response_model=OrderOut)
++def ship_order(order_id: int, db: sqlite3.Connection = Depends(get_db)) -> dict:
++    return order_service.ship_order(db, order_id)
++
++
++@router.post("/{order_id}/deliver", response_model=OrderOut)
++def deliver_order(order_id: int, db: sqlite3.Connection = Depends(get_db)) -> dict:
++    return order_service.deliver_order(db, order_id)
++
++
+ @router.post("/{order_id}/refund", response_model=OrderOut)
+ def refund_order(
+     order_id: int,
+diff --git a/app/services/orders.py b/app/services/orders.py
+index c94ac66..c194734 100644
+--- a/app/services/orders.py
++++ b/app/services/orders.py
+@@ -144,6 +144,38 @@ def get_order(conn: sqlite3.Connection, order_id: int) -> dict[str, Any]:
+     return order
+ 
+ 
++def _transition_order(
++    conn: sqlite3.Connection,
++    order_id: int,
++    allowed_from: str,
++    to_status: str,
++    error_message: str,
++) -> dict[str, Any]:
++    """Move an order to a new status if it is in the allowed source state."""
++    order = repositories.get_order_with_items(conn, order_id)
++    if order is None:
++        raise NotFoundError(f"Order {order_id} not found")
++    if order["status"] != allowed_from:
++        raise ConflictError(error_message)
++    conn.execute("UPDATE orders SET status = ? WHERE id = ?", (to_status, order_id))
++    conn.commit()
++    return get_order(conn, order_id)
++
++
++def ship_order(conn: sqlite3.Connection, order_id: int) -> dict[str, Any]:
++    """confirmed -> shipped."""
++    return _transition_order(
++        conn, order_id, "confirmed", "shipped", "Only confirmed orders can be shipped"
++    )
++
++
++def deliver_order(conn: sqlite3.Connection, order_id: int) -> dict[str, Any]:
++    """shipped -> delivered."""
++    return _transition_order(
++        conn, order_id, "shipped", "delivered", "Only shipped orders can be delivered"
++    )
++
++
+ def refund_order(
+     conn: sqlite3.Connection, order_id: int, payload: RefundCreate, now: datetime
+ ) -> dict[str, Any]:

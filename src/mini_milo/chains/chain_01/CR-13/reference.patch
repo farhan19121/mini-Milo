@@ -1,0 +1,291 @@
+diff --git a/app/db.py b/app/db.py
+index aa7a3c5..e529e48 100644
+--- a/app/db.py
++++ b/app/db.py
+@@ -37,6 +37,15 @@ CREATE TABLE IF NOT EXISTS orders (
+     refunded_cents INTEGER NOT NULL DEFAULT 0 CHECK (refunded_cents >= 0)
+ );
+ 
++CREATE TABLE IF NOT EXISTS audit_logs (
++    id INTEGER PRIMARY KEY AUTOINCREMENT,
++    action TEXT NOT NULL,
++    entity_type TEXT NOT NULL,
++    entity_id INTEGER NOT NULL,
++    detail TEXT NOT NULL,
++    created_at TEXT NOT NULL
++);
++
+ CREATE TABLE IF NOT EXISTS reservations (
+     id INTEGER PRIMARY KEY AUTOINCREMENT,
+     product_id INTEGER NOT NULL REFERENCES products(id),
+diff --git a/app/main.py b/app/main.py
+index 392d53d..3d8a8c2 100644
+--- a/app/main.py
++++ b/app/main.py
+@@ -3,7 +3,15 @@ from fastapi.responses import JSONResponse
+ 
+ from app.db import init_db
+ from app.repositories import ConflictError, NotFoundError
+-from app.routes import customers, discount_codes, orders, products, promotions, reservations
++from app.routes import (
++    audit,
++    customers,
++    discount_codes,
++    orders,
++    products,
++    promotions,
++    reservations,
++)
+ 
+ 
+ def create_app(db_path: str | None = None) -> FastAPI:
+@@ -31,6 +39,7 @@ def create_app(db_path: str | None = None) -> FastAPI:
+     app.include_router(discount_codes.router)
+     app.include_router(promotions.router)
+     app.include_router(reservations.router)
++    app.include_router(audit.router)
+     return app
+ 
+ 
+diff --git a/app/repositories.py b/app/repositories.py
+index b0f0a0f..246fabe 100644
+--- a/app/repositories.py
++++ b/app/repositories.py
+@@ -1,4 +1,5 @@
+ from datetime import datetime, timedelta
++import json
+ import sqlite3
+ from typing import Any
+ 
+@@ -264,6 +265,7 @@ def refund_discount_code_use(conn: sqlite3.Connection, code_id: int) -> bool:
+ def cancel_order(
+     conn: sqlite3.Connection,
+     order_id: int,
++    now: datetime,
+ ) -> dict[str, Any]:
+     """Cancel an order: restore stock, adjust points, refund code use, set status cancelled.
+     
+@@ -324,7 +326,16 @@ def cancel_order(
+         "UPDATE orders SET status = 'cancelled' WHERE id = ?",
+         (order_id,),
+     )
+-    
++
++    log_audit(
++        conn,
++        action="order_cancelled",
++        entity_type="order",
++        entity_id=order_id,
++        detail={"order_id": order_id},
++        now=now,
++    )
++
+     conn.commit()
+     return get_order_with_items(conn, order_id)
+ 
+@@ -356,6 +367,52 @@ def create_promotion(
+     return dict(row)
+ 
+ 
++def log_audit(
++    conn: sqlite3.Connection,
++    *,
++    action: str,
++    entity_type: str,
++    entity_id: int,
++    detail: dict[str, Any],
++    now: datetime,
++) -> None:
++    """Append an audit entry. The caller commits (same transaction as the change)."""
++    conn.execute(
++        """
++        INSERT INTO audit_logs (action, entity_type, entity_id, detail, created_at)
++        VALUES (?, ?, ?, ?, ?)
++        """,
++        (action, entity_type, entity_id, json.dumps(detail), now.isoformat()),
++    )
++
++
++def list_audit_logs(
++    conn: sqlite3.Connection,
++    *,
++    entity_type: str | None = None,
++    entity_id: int | None = None,
++) -> list[dict[str, Any]]:
++    query = "SELECT * FROM audit_logs"
++    conditions: list[str] = []
++    params: list[Any] = []
++    if entity_type is not None:
++        conditions.append("entity_type = ?")
++        params.append(entity_type)
++    if entity_id is not None:
++        conditions.append("entity_id = ?")
++        params.append(entity_id)
++    if conditions:
++        query += " WHERE " + " AND ".join(conditions)
++    query += " ORDER BY id"
++    rows = conn.execute(query, params).fetchall()
++    entries = []
++    for row in rows:
++        entry = dict(row)
++        entry["detail"] = json.loads(entry["detail"])
++        entries.append(entry)
++    return entries
++
++
+ def create_reservation(
+     conn: sqlite3.Connection, *, product_id: int, quantity: int, now: datetime
+ ) -> dict[str, Any]:
+@@ -377,6 +434,14 @@ def create_reservation(
+         """,
+         (product_id, quantity, now.isoformat(), expires_at),
+     )
++    log_audit(
++        conn,
++        action="reservation_created",
++        entity_type="reservation",
++        entity_id=cursor.lastrowid,
++        detail={"reservation_id": cursor.lastrowid, "product_id": product_id, "quantity": quantity},
++        now=now,
++    )
+     conn.commit()
+     return get_reservation(conn, cursor.lastrowid)
+ 
+@@ -390,7 +455,9 @@ def get_reservation(conn: sqlite3.Connection, reservation_id: int) -> dict[str,
+ 
+ def expire_held_reservations(conn: sqlite3.Connection, now: datetime) -> None:
+     """Lazily expire holds whose expires_at has passed, restoring their stock."""
+-    rows = conn.execute("SELECT * FROM reservations WHERE status = 'held'").fetchall()
++    rows = conn.execute(
++        "SELECT * FROM reservations WHERE status = 'held' ORDER BY id"
++    ).fetchall()
+     changed = False
+     for row in rows:
+         if datetime.fromisoformat(row["expires_at"]) <= now:
+@@ -401,6 +468,14 @@ def expire_held_reservations(conn: sqlite3.Connection, now: datetime) -> None:
+             conn.execute(
+                 "UPDATE reservations SET status = 'expired' WHERE id = ?", (row["id"],)
+             )
++            log_audit(
++                conn,
++                action="reservation_expired",
++                entity_type="reservation",
++                entity_id=row["id"],
++                detail={"reservation_id": row["id"]},
++                now=now,
++            )
+             changed = True
+     if changed:
+         conn.commit()
+@@ -424,6 +499,14 @@ def release_reservation(
+     conn.execute(
+         "UPDATE reservations SET status = 'released' WHERE id = ?", (reservation_id,)
+     )
++    log_audit(
++        conn,
++        action="reservation_released",
++        entity_type="reservation",
++        entity_id=reservation_id,
++        detail={"reservation_id": reservation_id},
++        now=now,
++    )
+     conn.commit()
+     return get_reservation(conn, reservation_id)
+ 
+diff --git a/app/routes/audit.py b/app/routes/audit.py
+new file mode 100644
+index 0000000..c81f8ca
+--- /dev/null
++++ b/app/routes/audit.py
+@@ -0,0 +1,19 @@
++import sqlite3
++
++from fastapi import APIRouter, Depends
++
++from app import repositories
++from app.db import get_db
++from app.schemas import AuditOut
++
++router = APIRouter(prefix="/audit-log", tags=["audit-log"])
++
++
++@router.get("", response_model=list[AuditOut])
++def list_audit_log(
++    entity_type: str | None = None,
++    entity_id: int | None = None,
++    db: sqlite3.Connection = Depends(get_db),
++) -> list[dict]:
++    """Read-only view of the system-written audit log, oldest entry first."""
++    return repositories.list_audit_logs(db, entity_type=entity_type, entity_id=entity_id)
+diff --git a/app/routes/orders.py b/app/routes/orders.py
+index a35139c..21af8d6 100644
+--- a/app/routes/orders.py
++++ b/app/routes/orders.py
+@@ -48,8 +48,12 @@ def refund_order(
+ 
+ 
+ @router.post("/{order_id}/cancel", response_model=OrderOut)
+-def cancel_order(order_id: int, db: sqlite3.Connection = Depends(get_db)) -> dict:
+-    result = repositories.cancel_order(db, order_id)
++def cancel_order(
++    order_id: int,
++    db: sqlite3.Connection = Depends(get_db),
++    now: datetime = Depends(get_clock),
++) -> dict:
++    result = repositories.cancel_order(db, order_id, now)
+     if result is None:
+         raise NotFoundError(f"Order {order_id} not found")
+     return result
+diff --git a/app/schemas.py b/app/schemas.py
+index 47ef386..fda19c7 100644
+--- a/app/schemas.py
++++ b/app/schemas.py
+@@ -95,6 +95,15 @@ class ReservationCreate(BaseModel):
+     quantity: int = Field(ge=1)
+ 
+ 
++class AuditOut(BaseModel):
++    id: int
++    action: str
++    entity_type: str
++    entity_id: int
++    detail: dict
++    created_at: datetime
++
++
+ class ReservationOut(BaseModel):
+     id: int
+     product_id: int
+diff --git a/app/services/orders.py b/app/services/orders.py
+index 46846f6..9a869f3 100644
+--- a/app/services/orders.py
++++ b/app/services/orders.py
+@@ -131,6 +131,14 @@ def create_order(
+                 quantity=quantity,
+                 unit_price_cents=unit_price_cents,
+             )
++        repositories.log_audit(
++            conn,
++            action="order_created",
++            entity_type="order",
++            entity_id=order_id,
++            detail={"order_id": order_id, "total_cents": pricing.total_cents},
++            now=now,
++        )
+         conn.commit()
+     except Exception:
+         conn.rollback()
+@@ -232,5 +240,13 @@ def refund_order(
+         "UPDATE orders SET refunded_cents = refunded_cents + ? WHERE id = ?",
+         (refund_cents, order_id),
+     )
++    repositories.log_audit(
++        conn,
++        action="order_refunded",
++        entity_type="order",
++        entity_id=order_id,
++        detail={"order_id": order_id, "refund_cents": refund_cents},
++        now=now,
++    )
+     conn.commit()
+     return get_order(conn, order_id)

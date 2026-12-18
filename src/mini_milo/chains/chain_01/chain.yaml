@@ -1,4 +1,4 @@
-# chain_01: TinyShop long-horizon change-request chain (steps 1-8 of 14).
+# chain_01: TinyShop long-horizon change-request chain (all 14 steps).
 # Each step is applied on top of the previous one. Tests are cumulative:
 # a step only passes if its own hidden tests AND every earlier test pass.
 # Exception: `kind: refactor` steps change no behaviour; their hidden tests
@@ -70,3 +70,51 @@ steps:
     kind: refactor
     tests_added: 15
     trap: None observable; any behaviour change fails the regression net. Structure is judged by the rubric.
+  - id: CR-09
+    title: Buy-2-get-1 promotions
+    spec: CR-09/spec.md
+    hidden_tests: CR-09/tests_hidden/
+    reference_patch: CR-09/reference.patch
+    kind: feature
+    tests_added: 15
+    trap: Promotion applies before the code; quantities aggregate per product; q//3 free units.
+  - id: CR-10
+    title: Partial refunds
+    spec: CR-10/spec.md
+    hidden_tests: CR-10/tests_hidden/
+    reference_patch: CR-10/reference.patch
+    kind: feature
+    tests_added: 14
+    trap: Refund = floor(total * line / subtotal); cumulative per product; money-only.
+  - id: CR-11
+    title: Order status machine
+    spec: CR-11/spec.md
+    hidden_tests: CR-11/tests_hidden/
+    reference_patch: CR-11/reference.patch
+    kind: feature
+    tests_added: 11
+    trap: Additive confirmed->shipped->delivered; transitions are not idempotent; cancel stays confirmed-only.
+  - id: CR-12
+    title: Stock reservations
+    spec: CR-12/spec.md
+    hidden_tests: CR-12/tests_hidden/
+    reference_patch: CR-12/reference.patch
+    kind: feature
+    tests_added: 15
+    trap: Holds deduct stock immediately; lazy expiry via injected clock; restore exactly once.
+  - id: CR-13
+    title: Audit log
+    spec: CR-13/spec.md
+    hidden_tests: CR-13/tests_hidden/
+    reference_patch: CR-13/reference.patch
+    kind: feature
+    tests_added: 12
+    trap: Same-transaction writes; rejected operations and idempotent re-cancels log nothing.
+  - id: CR-14
+    title: Idempotency keys and cursor pagination
+    spec: CR-14/spec.md
+    hidden_tests: CR-14/tests_hidden/
+    reference_patch: CR-14/reference.patch
+    kind: feature
+    tests_added: 14
+    trap: Failed requests do not consume a key; replay returns 200; no limit means the plain list shape.

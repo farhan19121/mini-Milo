@@ -1,0 +1,171 @@
+diff --git a/app/db.py b/app/db.py
+index 439677f..87f6633 100644
+--- a/app/db.py
++++ b/app/db.py
+@@ -33,7 +33,17 @@ CREATE TABLE IF NOT EXISTS orders (
+     points_redeemed INTEGER NOT NULL DEFAULT 0 CHECK (points_redeemed >= 0),
+     tax_cents INTEGER NOT NULL DEFAULT 0 CHECK (tax_cents >= 0),
+     tax_region TEXT,
+-    promotion_discount_cents INTEGER NOT NULL DEFAULT 0 CHECK (promotion_discount_cents >= 0)
++    promotion_discount_cents INTEGER NOT NULL DEFAULT 0 CHECK (promotion_discount_cents >= 0),
++    refunded_cents INTEGER NOT NULL DEFAULT 0 CHECK (refunded_cents >= 0)
++);
++
++CREATE TABLE IF NOT EXISTS order_refunds (
++    id INTEGER PRIMARY KEY AUTOINCREMENT,
++    order_id INTEGER NOT NULL REFERENCES orders(id),
++    product_id INTEGER NOT NULL REFERENCES products(id),
++    quantity INTEGER NOT NULL CHECK (quantity > 0),
++    refund_cents INTEGER NOT NULL CHECK (refund_cents >= 0),
++    created_at TEXT NOT NULL
+ );
+ 
+ CREATE TABLE IF NOT EXISTS promotions (
+diff --git a/app/routes/orders.py b/app/routes/orders.py
+index e98eea4..a0d5832 100644
+--- a/app/routes/orders.py
++++ b/app/routes/orders.py
+@@ -7,7 +7,7 @@ from app import repositories
+ from app.clock import get_clock
+ from app.db import get_db
+ from app.repositories import ConflictError
+-from app.schemas import OrderCreate, OrderOut
++from app.schemas import OrderCreate, OrderOut, RefundCreate
+ from app.services import orders as order_service
+ 
+ router = APIRouter(prefix="/orders", tags=["orders"])
+@@ -27,6 +27,16 @@ def get_order(order_id: int, db: sqlite3.Connection = Depends(get_db)) -> dict:
+     return order_service.get_order(db, order_id)
+ 
+ 
++@router.post("/{order_id}/refund", response_model=OrderOut)
++def refund_order(
++    order_id: int,
++    payload: RefundCreate,
++    db: sqlite3.Connection = Depends(get_db),
++    now: datetime = Depends(get_clock),
++) -> dict:
++    return order_service.refund_order(db, order_id, payload, now)
++
++
+ @router.post("/{order_id}/cancel", response_model=OrderOut)
+ def cancel_order(order_id: int, db: sqlite3.Connection = Depends(get_db)) -> dict:
+     result = repositories.cancel_order(db, order_id)
+diff --git a/app/schemas.py b/app/schemas.py
+index fb8e435..26da29f 100644
+--- a/app/schemas.py
++++ b/app/schemas.py
+@@ -81,9 +81,15 @@ class OrderOut(BaseModel):
+     tax_cents: int = 0
+     tax_region: str | None = None
+     promotion_discount_cents: int = 0
++    refunded_cents: int = 0
+     items: list[OrderItemOut]
+ 
+ 
++class RefundCreate(BaseModel):
++    product_id: int = Field(gt=0)
++    quantity: int = Field(ge=1)
++
++
+ class PromotionCreate(BaseModel):
+     kind: str
+     product_id: int | None = Field(default=None, gt=0)
+diff --git a/app/services/orders.py b/app/services/orders.py
+index 5c4aac3..c94ac66 100644
+--- a/app/services/orders.py
++++ b/app/services/orders.py
+@@ -4,8 +4,8 @@ from typing import Any
+ 
+ from app import repositories
+ from app.repositories import ConflictError, NotFoundError
+-from app.schemas import OrderCreate
+-from app.services.pricing import price_order
++from app.schemas import OrderCreate, RefundCreate
++from app.services.pricing import compute_refund_cents, price_order
+ 
+ 
+ def _check_code_is_usable(
+@@ -142,3 +142,60 @@ def get_order(conn: sqlite3.Connection, order_id: int) -> dict[str, Any]:
+     if order is None:
+         raise NotFoundError(f"Order {order_id} not found")
+     return order
++
++
++def refund_order(
++    conn: sqlite3.Connection, order_id: int, payload: RefundCreate, now: datetime
++) -> dict[str, Any]:
++    """Refund a proportional share of the charged total for part of an order.
++
++    Money-only: no stock, points, code or tax changes.
++    """
++    order = repositories.get_order_with_items(conn, order_id)
++    if order is None:
++        raise NotFoundError(f"Order {order_id} not found")
++    if order["status"] != "confirmed":
++        raise ConflictError("Only confirmed orders can be refunded")
++
++    item = next(
++        (i for i in order["items"] if i["product_id"] == payload.product_id), None
++    )
++    if item is None:
++        raise ConflictError(f"Product {payload.product_id} is not part of this order")
++
++    already_refunded_qty = conn.execute(
++        """
++        SELECT COALESCE(SUM(quantity), 0) AS qty
++        FROM order_refunds
++        WHERE order_id = ? AND product_id = ?
++        """,
++        (order_id, payload.product_id),
++    ).fetchone()["qty"]
++    if payload.quantity > item["quantity"] - already_refunded_qty:
++        raise ConflictError("Refund quantity exceeds ordered quantity")
++
++    line_cents = payload.quantity * item["unit_price_cents"]
++    refund_cents = compute_refund_cents(
++        order["total_cents"], order["subtotal_cents"], line_cents
++    )
++
++    already_refunded_cents = conn.execute(
++        "SELECT COALESCE(SUM(refund_cents), 0) AS cents FROM order_refunds WHERE order_id = ?",
++        (order_id,),
++    ).fetchone()["cents"]
++    if already_refunded_cents + refund_cents > order["total_cents"]:
++        raise ConflictError("Refund exceeds order total")
++
++    conn.execute(
++        """
++        INSERT INTO order_refunds (order_id, product_id, quantity, refund_cents, created_at)
++        VALUES (?, ?, ?, ?, ?)
++        """,
++        (order_id, payload.product_id, payload.quantity, refund_cents, now.isoformat()),
++    )
++    conn.execute(
++        "UPDATE orders SET refunded_cents = refunded_cents + ? WHERE id = ?",
++        (refund_cents, order_id),
++    )
++    conn.commit()
++    return get_order(conn, order_id)
+diff --git a/app/services/pricing.py b/app/services/pricing.py
+index d6fc04c..51e3c79 100644
+--- a/app/services/pricing.py
++++ b/app/services/pricing.py
+@@ -65,6 +65,17 @@ def allocate_prorate(total_cents: int, line_totals: list[int]) -> list[int]:
+     return allocations
+ 
+ 
++def compute_refund_cents(total_cents: int, subtotal_cents: int, line_cents: int) -> int:
++    """A line's proportional share of the charged total, floored.
++
++    A zero subtotal refunds nothing. The share is derived from the charged
++    total, so discounts, promotions, redemptions and tax are already baked in.
++    """
++    if subtotal_cents == 0:
++        return 0
++    return (total_cents * line_cents) // subtotal_cents
++
++
+ def compute_tax(
+     allocations: list[int],
+     categories: list[str],

@@ -1,0 +1,231 @@
+diff --git a/app/db.py b/app/db.py
+index e529e48..ed11473 100644
+--- a/app/db.py
++++ b/app/db.py
+@@ -37,6 +37,13 @@ CREATE TABLE IF NOT EXISTS orders (
+     refunded_cents INTEGER NOT NULL DEFAULT 0 CHECK (refunded_cents >= 0)
+ );
+ 
++CREATE TABLE IF NOT EXISTS idempotency_keys (
++    key TEXT PRIMARY KEY,
++    fingerprint TEXT NOT NULL,
++    order_id INTEGER NOT NULL REFERENCES orders(id),
++    created_at TEXT NOT NULL
++);
++
+ CREATE TABLE IF NOT EXISTS audit_logs (
+     id INTEGER PRIMARY KEY AUTOINCREMENT,
+     action TEXT NOT NULL,
+diff --git a/app/repositories.py b/app/repositories.py
+index 246fabe..4a87bdb 100644
+--- a/app/repositories.py
++++ b/app/repositories.py
+@@ -45,14 +45,14 @@ def get_product(conn: sqlite3.Connection, product_id: int) -> dict[str, Any] | N
+     return _row_to_product(row) if row is not None else None
+ 
+ 
+-def list_products(
+-    conn: sqlite3.Connection,
++def _product_filters(
+     *,
+-    active: bool | None = None,
+-    category: str | None = None,
+-    min_price: int | None = None,
+-    max_price: int | None = None,
+-) -> list[dict[str, Any]]:
++    active: bool | None,
++    category: str | None,
++    min_price: int | None,
++    max_price: int | None,
++    cursor: int | None = None,
++) -> tuple[str, list[Any]]:
+     clauses: list[str] = []
+     params: list[Any] = []
+     if active is not None:
+@@ -67,11 +67,53 @@ def list_products(
+     if max_price is not None:
+         clauses.append("price_cents <= ?")
+         params.append(max_price)
++    if cursor is not None:
++        clauses.append("id > ?")
++        params.append(cursor)
+     where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
++    return where, params
++
++
++def list_products(
++    conn: sqlite3.Connection,
++    *,
++    active: bool | None = None,
++    category: str | None = None,
++    min_price: int | None = None,
++    max_price: int | None = None,
++) -> list[dict[str, Any]]:
++    where, params = _product_filters(
++        active=active, category=category, min_price=min_price, max_price=max_price
++    )
+     rows = conn.execute(f"SELECT * FROM products {where} ORDER BY id", params).fetchall()
+     return [_row_to_product(row) for row in rows]
+ 
+ 
++def page_products(
++    conn: sqlite3.Connection,
++    *,
++    active: bool | None = None,
++    category: str | None = None,
++    min_price: int | None = None,
++    max_price: int | None = None,
++    cursor: int | None = None,
++    limit: int = 50,
++) -> tuple[list[dict[str, Any]], int | None]:
++    """One cursor-paginated page. Returns (items, next_cursor); next_cursor is
++    the last item's id when more matching products remain, else None."""
++    where, params = _product_filters(
++        active=active, category=category, min_price=min_price,
++        max_price=max_price, cursor=cursor,
++    )
++    rows = conn.execute(
++        f"SELECT * FROM products {where} ORDER BY id LIMIT ?", [*params, limit + 1]
++    ).fetchall()
++    has_more = len(rows) > limit
++    items = [_row_to_product(row) for row in rows[:limit]]
++    next_cursor = items[-1]["id"] if has_more else None
++    return items, next_cursor
++
++
+ def decrement_product_stock(
+     conn: sqlite3.Connection, product_id: int, quantity: int
+ ) -> bool:
+@@ -367,6 +409,28 @@ def create_promotion(
+     return dict(row)
+ 
+ 
++def get_idempotency_record(
++    conn: sqlite3.Connection, key: str
++) -> dict[str, Any] | None:
++    row = conn.execute(
++        "SELECT * FROM idempotency_keys WHERE key = ?", (key,)
++    ).fetchone()
++    return dict(row) if row is not None else None
++
++
++def save_idempotency_record(
++    conn: sqlite3.Connection, *, key: str, fingerprint: str, order_id: int, now: datetime
++) -> None:
++    conn.execute(
++        """
++        INSERT INTO idempotency_keys (key, fingerprint, order_id, created_at)
++        VALUES (?, ?, ?, ?)
++        """,
++        (key, fingerprint, order_id, now.isoformat()),
++    )
++    conn.commit()
++
++
+ def log_audit(
+     conn: sqlite3.Connection,
+     *,
+diff --git a/app/routes/orders.py b/app/routes/orders.py
+index 21af8d6..4288e15 100644
+--- a/app/routes/orders.py
++++ b/app/routes/orders.py
+@@ -1,7 +1,8 @@
+ from datetime import datetime
++import json
+ import sqlite3
+ 
+-from fastapi import APIRouter, Depends, status
++from fastapi import APIRouter, Depends, Header, Response, status
+ 
+ from app import repositories
+ from app.clock import get_clock
+@@ -13,13 +14,40 @@ from app.services import orders as order_service
+ router = APIRouter(prefix="/orders", tags=["orders"])
+ 
+ 
++def _fingerprint(payload: OrderCreate) -> str:
++    """Canonical JSON of the request body: sorted keys, stable formatting."""
++    return json.dumps(payload.model_dump(), sort_keys=True, default=str)
++
++
+ @router.post("", response_model=OrderOut, status_code=status.HTTP_201_CREATED)
+ def create_order(
+     payload: OrderCreate,
++    response: Response,
+     db: sqlite3.Connection = Depends(get_db),
+     now: datetime = Depends(get_clock),
++    idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
+ ) -> dict:
+-    return order_service.create_order(db, payload, now)
++    if idempotency_key is not None:
++        record = repositories.get_idempotency_record(db, idempotency_key)
++        if record is not None:
++            if record["fingerprint"] != _fingerprint(payload):
++                raise ConflictError(
++                    "Idempotency-Key already used with a different request"
++                )
++            response.status_code = status.HTTP_200_OK
++            return order_service.get_order(db, record["order_id"])
++
++    order = order_service.create_order(db, payload, now)
++    if idempotency_key is not None:
++        # Only successful creations consume the key.
++        repositories.save_idempotency_record(
++            db,
++            key=idempotency_key,
++            fingerprint=_fingerprint(payload),
++            order_id=order["id"],
++            now=now,
++        )
++    return order
+ 
+ 
+ @router.get("/{order_id}", response_model=OrderOut)
+diff --git a/app/routes/products.py b/app/routes/products.py
+index 46410e9..0c17894 100644
+--- a/app/routes/products.py
++++ b/app/routes/products.py
+@@ -24,25 +24,40 @@ def create_product(
+     )
+ 
+ 
+-@router.get("", response_model=list[ProductOut])
++@router.get("")
+ def list_products(
+     active: bool | None = None,
+     category: str | None = None,
+     min_price: int | None = Query(default=None, ge=0),
+     max_price: int | None = Query(default=None, ge=0),
++    limit: int | None = Query(default=None, ge=1),
++    cursor: int | None = Query(default=None, ge=1),
+     db: sqlite3.Connection = Depends(get_db),
+-) -> list[dict]:
++):
++    """List products. Without `limit` a plain list; with `limit` a cursor
++    page: {"items": [...], "next_cursor": id|null}."""
+     if min_price is not None and max_price is not None and min_price > max_price:
+         raise HTTPException(
+             status_code=422, detail="min_price must not be greater than max_price"
+         )
+-    return repositories.list_products(
++    if limit is None:
++        return repositories.list_products(
++            db,
++            active=active,
++            category=category,
++            min_price=min_price,
++            max_price=max_price,
++        )
++    items, next_cursor = repositories.page_products(
+         db,
+         active=active,
+         category=category,
+         min_price=min_price,
+         max_price=max_price,
++        cursor=cursor,
++        limit=limit,
+     )
++    return {"items": items, "next_cursor": next_cursor}
+ 
+ 
+ @router.get("/{product_id}", response_model=ProductOut)
