@@ -36,7 +36,10 @@ def run_episode(
     steps = steps[:max_steps] if max_steps else steps
     saver = SqliteSaver(sqlite3.connect(str(checkpoint_path), check_same_thread=False))
     graph = build_graph(model, tools, logger, checkpointer=saver)
-    config = {"configurable": {"thread_id": logger.meta.get("run_id", "episode")}}
+    config = {
+        "configurable": {"thread_id": logger.meta.get("run_id", "episode")},
+        "recursion_limit": 200,  # runaway loops fail fast, not at 10k steps
+    }
 
     results: list[dict[str, Any]] = []
     messages: list[dict[str, Any]] = []
@@ -78,13 +81,21 @@ def run_episode(
             "attempt": 0,
             "tool_calls": 0,
             "plan_done": False,
+            "edits_made": False,
             "act_outcome": "tool",
             "visible_passed": None,
             "step_status": "",
             **tokens,
             "budget_exhausted": False,
         }
-        state_out = graph.invoke(state_in, config=config)
+        try:
+            state_out = graph.invoke(state_in, config=config)
+        except Exception as exc:  # a broken step must not kill the episode
+            logger.event("step_crashed", step=step_id, error=f"{type(exc).__name__}: {exc}"[:300])
+            results.append({"step": step_id, "agent": "crashed", "scored": False})
+            messages = state_in["messages"]
+            continue
+
         messages = state_out["messages"]
         tokens = {
             "prompt_tokens": state_out.get("prompt_tokens", 0),

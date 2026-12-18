@@ -45,6 +45,8 @@ Rules:
   run_tests      {}                          (runs the visible test suite)
 - Read before you write. Run the tests before saying done.
 - If tests fail, read the output, fix the cause, and run them again.
+- NEVER say done without changing code: reading files and running the
+  untouched test suite proves nothing. Implement the change request first.
 """
 
 
@@ -104,7 +106,8 @@ def build_graph(
         }
         logger.event(
             "llm_call", step=state.get("step_id"), node="plan",
-            tokens=reply.completion_tokens,
+            prompt_tokens=reply.prompt_tokens,
+            completion_tokens=reply.completion_tokens,
         )
         return {
             "messages": [*state["messages"], {"role": "assistant", "content": reply.text}],
@@ -118,23 +121,17 @@ def build_graph(
             logger.event("budget_exhausted", step=state.get("step_id"))
             return {"step_status": "failed", "act_outcome": ""}
         if state.get("tool_calls", 0) >= MAX_TOOL_CALLS_PER_ATTEMPT:
+            # End the attempt: decide() will retry or fail the step. Routing
+            # back to act() here would spin forever.
             logger.event("tool_budget_exhausted", step=state.get("step_id"))
-            return {
-                "messages": [
-                    *state["messages"],
-                    {
-                        "role": "user",
-                        "content": "TOOL BUDGET EXHAUSTED for this attempt. "
-                        "Summarise with {\"action\": \"done\"}.",
-                    },
-                ],
-                "act_outcome": "tool",
-            }
+            return {"act_outcome": "budget", "visible_passed": None}
 
         reply, token_updates = _call(state, {})
         logger.event(
             "llm_call", step=state.get("step_id"), node="act",
-            attempt=state.get("attempt", 0), tokens=reply.completion_tokens,
+            attempt=state.get("attempt", 0),
+            prompt_tokens=reply.prompt_tokens,
+            completion_tokens=reply.completion_tokens,
         )
         action = parse_action(reply.text)
         messages = [*state["messages"], {"role": "assistant", "content": reply.text}]
@@ -156,6 +153,25 @@ def build_graph(
             }
 
         if action.get("action") == "done":
+            if not state.get("edits_made"):
+                # Deterministic guard rail: "done" with zero edits is an empty
+                # change request. Push back once per attempt, budgeted.
+                logger.event("done_without_edits", step=state.get("step_id"))
+                messages.append(
+                    {
+                        "role": "user",
+                        "content": "REJECTED: you have not modified any code yet. "
+                        "Reading files and passing the untouched tests proves "
+                        "nothing. Implement the change request now (write_file or "
+                        "apply_patch), then run the tests.",
+                    }
+                )
+                return {
+                    "messages": messages,
+                    "tool_calls": state.get("tool_calls", 0) + 1,
+                    "act_outcome": "tool",
+                    **token_updates,
+                }
             return {"messages": messages, "act_outcome": "done", **token_updates}
 
         if action.get("action") != "tool":
@@ -194,9 +210,11 @@ def build_graph(
             attempt=state.get("attempt", 0),
         )
         messages.append(_result_message(name, report.ok, report.output))
+        edited = name in ("write_file", "apply_patch") and report.ok
         return {
             "messages": messages,
             "tool_calls": state.get("tool_calls", 0) + 1,
+            "edits_made": state.get("edits_made", False) or edited,
             "act_outcome": "tool",
             **token_updates,
         }
@@ -257,6 +275,8 @@ def build_graph(
             return END
         if outcome == "done":
             return "run_tests"
+        if outcome == "budget":
+            return "decide"
         return "act"
 
     def after_decide(state: AgentState) -> str:
@@ -269,7 +289,9 @@ def build_graph(
     graph.add_node("decide", decide)
     graph.set_entry_point("plan")
     graph.add_edge("plan", "act")
-    graph.add_conditional_edges("act", after_act, ["act", "run_tests", END])
+    graph.add_conditional_edges(
+        "act", after_act, ["act", "run_tests", "decide", END]
+    )
     graph.add_edge("run_tests", "decide")
     graph.add_conditional_edges("decide", after_decide, ["act", END])
     return graph.compile(checkpointer=checkpointer)
