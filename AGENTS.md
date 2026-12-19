@@ -222,6 +222,15 @@ Legend: [x] done, [~] done but needs owner action, [ ] not started.
       CR-04 visible suite (which includes those steps' tests) starts red —
       the agent either repairs under that pressure or drowns in it. Either
       outcome is reportable.
+- [x] Strategy B measured (2026-12-19): `ultra-B-5step-v2` (clean; v1's
+      CR-04/05 were invalidated by NIM connection errors) — **2/5**
+      `[1,0,0,1,0]` vs A's 3/5. Key mechanics observed: (1) post-rollback,
+      CR-04 started red and the agent **rebuilt CR-02..04 in one step,
+      94/94 cumulative** — forced early repair is real; (2) CR-05 then
+      failed by one test (108/109 vs A's 109/109); (3) cost: B 3.0M tokens
+      / 31 min vs A 1.33M / 22 min. **Verdict: no winner at n=1 — A edged
+      B on score and cost, B forced cleaner mid-chain recovery. Taxonomy
+      D2 updated with both effects. Do not headline until 3 seeds.**
 - [ ] Strategy C (rolling summary memory), D (B+C).
 - [ ] Layer-2 rubric judge, `ruff`, `radon`.
 - [ ] Anti-cheat hardening (checksum tamper detection already in scoring).

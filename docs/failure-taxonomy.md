@@ -89,14 +89,22 @@ Documented because "the harness lied" is itself a finding.
 - **Implication:** step-level pass/fail understates long-horizon capability;
   final-state scoring tells a different story than per-step scoring.
 
-### D2. Rollback destroys repairs *(strategy B, negative result)*
-- **Symptom:** failed step rolled back to last checkpoint; agent's partial
-  repairs (made while facing the red suite in later steps) are erased;
-  next steps start from a state they cannot build on.
-- **Evidence:** `ultra-B-5step` (v1): B scored 1/5 vs A's 3/5. CR-03 agent
-  repaired CR-02's code to pass visible tests; the CR-03 rollback wiped it.
-- **Implication:** naive rollback is self-defeating when models self-heal.
-  Pending confirmation on `ultra-B-5step-v2` (v1's CR-04/05 were A4-invalid).
+### D2. Rollback: destroys some repairs, forces others *(strategy B, mixed)*
+- **v1** (`ultra-B-5step`, CR-04/05 invalid per A4): B scored 1/5 vs A's
+  3/5. CR-03 agent repaired CR-02's code to pass visible tests; the CR-03
+  rollback wiped it. Looked like "rollback is self-defeating".
+- **v2** (`ultra-B-5step-v2`, clean): B scored **2/5** `[1,0,0,1,0]`.
+  After the CR-02/03 rollbacks, CR-04 started from the CR-01 checkpoint
+  facing a red visible suite — and the agent **rebuilt discount codes +
+  restrictions + loyalty points in one step, passing 94/94 cumulative**.
+  Then CR-05 failed by **one test** (108/109); A's final state was 109/109.
+- **Refined implication:** rollback has two opposing effects. It *forces*
+  early, visible repair (CR-04's 94/94 comeback is real and A never
+  achieved it so cleanly), but it also *erases* in-flight repairs and made
+  the episode 2.3x more expensive (3.0M vs 1.33M tokens, 31 vs 22 min).
+- **Honesty caveat:** n=1 per cell with a stochastic model. A 3/5 vs 2/5
+  difference is anecdote, not result. The plan's 3-seed requirement exists
+  for exactly this; do not headline A-vs-B until seeds land.
 
 ---
 

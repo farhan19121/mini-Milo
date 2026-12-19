@@ -113,7 +113,9 @@ def plot(curves: dict[str, dict], out_dir: Path) -> list[Path]:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--runs-dir", default="runs")
-    parser.add_argument("--filter", default=None, help="substring filter on run id")
+    parser.add_argument("--filter", default=None,
+                        help="comma-separated substrings; a run matches if any "
+                             "appears in its id")
     parser.add_argument("--include-stub", action="store_true",
                         help="include stub plumbing runs (not benchmark results)")
     args = parser.parse_args()
@@ -122,7 +124,8 @@ def main() -> int:
     if not args.include_stub:
         runs = [r for r in runs if r.model != "stub"]
     if args.filter:
-        runs = [r for r in runs if args.filter in r.run_id]
+        patterns = [p.strip() for p in args.filter.split(",") if p.strip()]
+        runs = [r for r in runs if any(p in r.run_id for p in patterns)]
     if not runs:
         print("no trajectories found")
         return 1
