@@ -60,12 +60,7 @@ class NimModel:
 _FENCE_RE = re.compile(r"```(?:json)?\s*(.*?)```", re.DOTALL)
 
 
-def parse_action(text: str) -> dict | None:
-    """Extract the single JSON action object from a model reply.
-
-    Tolerates code fences and surrounding prose by taking the first balanced
-    {...} block that parses. Returns None when nothing parses.
-    """
+def _json_candidates(text: str) -> list[str]:
     candidates: list[str] = []
     candidates.extend(match.strip() for match in _FENCE_RE.findall(text))
     start = text.find("{")
@@ -80,7 +75,12 @@ def parse_action(text: str) -> dict | None:
                     candidates.append(text[start : end + 1])
                     break
         start = text.find("{", start + 1)
-    for candidate in candidates:
+    return candidates
+
+
+def parse_action(text: str) -> dict | None:
+    """The first JSON action object in a model reply, or None."""
+    for candidate in _json_candidates(text):
         try:
             parsed = json.loads(candidate)
         except json.JSONDecodeError:
@@ -88,6 +88,24 @@ def parse_action(text: str) -> dict | None:
         if isinstance(parsed, dict) and "action" in parsed:
             return parsed
     return None
+
+
+def parse_actions(text: str) -> list[dict]:
+    """All JSON action objects in a model reply, in order.
+
+    Models frequently batch several actions per turn; dropping all but the
+    first silently truncated their intent (measured: this single harness bug
+    caused most early 'failures'). Execute the whole batch instead.
+    """
+    actions: list[dict] = []
+    for candidate in _json_candidates(text):
+        try:
+            parsed = json.loads(candidate)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(parsed, dict) and "action" in parsed:
+            actions.append(parsed)
+    return actions
 
 
 class StubModel:

@@ -17,7 +17,7 @@ from typing import Any, Callable
 
 from langgraph.graph import END, StateGraph
 
-from mini_milo.agent.llm import LLMReply, parse_action
+from mini_milo.agent.llm import LLMReply, parse_actions
 from mini_milo.agent.state import AgentState
 from mini_milo.tools import AgentTools, ToolError
 
@@ -35,9 +35,10 @@ You implement one change request at a time inside a sandboxed workspace.
 
 Rules:
 - You may only modify files under app/. The tests folder is read-only.
-- Respond with EXACTLY ONE JSON object and nothing else:
+- Respond with JSON action objects and nothing else. You may emit several
+  per turn; they execute in order:
   {"action": "tool", "tool": "<name>", "args": { ... }}
-  or, when you believe the change request is complete:
+  and, when you believe the change request is complete (as the LAST action):
   {"action": "done", "summary": "one sentence"}
 - Available tools:
   read_file      {"path": "app/services/orders.py"}
@@ -143,15 +144,15 @@ def build_graph(
             prompt_tokens=reply.prompt_tokens,
             completion_tokens=reply.completion_tokens,
         )
-        action = parse_action(reply.text)
+        actions = parse_actions(reply.text)
         messages = [*state["messages"], {"role": "assistant", "content": reply.text}]
 
-        if action is None:
+        if not actions:
             messages.append(
                 {
                     "role": "user",
-                    "content": "INVALID RESPONSE. Reply with exactly one JSON "
-                    'object, e.g. {"action": "tool", "tool": "read_file", '
+                    "content": "INVALID RESPONSE. Reply with one or more JSON "
+                    'action objects, e.g. {"action": "tool", "tool": "read_file", '
                     '"args": {"path": "app/main.py"}}.',
                 }
             )
@@ -162,99 +163,129 @@ def build_graph(
                 **token_updates,
             }
 
-        if action.get("action") == "done":
-            if not state.get("edits_made"):
-                # Deterministic guard rail: "done" with zero edits is an empty
-                # change request. Push back once per attempt, budgeted.
-                logger.event("done_without_edits", step=state.get("step_id"))
+        tool_calls = state.get("tool_calls", 0)
+        edits_made = state.get("edits_made", False)
+        test_streak = state.get("test_streak", 0)
+        test_nudged = state.get("test_nudged", False)
+
+        # Models batch several actions per turn; execute the whole batch in
+        # order (dropping actions silently truncated intent — a measured bug).
+        for action in actions:
+            kind = action.get("action")
+
+            if kind == "done":
+                if not edits_made:
+                    # Deterministic guard rail: "done" with zero edits is an
+                    # empty change request. Push back, budgeted.
+                    logger.event("done_without_edits", step=state.get("step_id"))
+                    messages.append(
+                        {
+                            "role": "user",
+                            "content": "REJECTED: you have not modified any code "
+                            "yet. Reading files and passing the untouched tests "
+                            "proves nothing. Implement the change request now "
+                            "(write_file or apply_patch), then run the tests.",
+                        }
+                    )
+                    tool_calls += 1
+                    break
+                logger.event("batch", step=state.get("step_id"), actions=len(actions))
+                return {
+                    "messages": messages,
+                    "tool_calls": tool_calls,
+                    "edits_made": edits_made,
+                    "test_streak": test_streak,
+                    "test_nudged": test_nudged,
+                    "act_outcome": "done",
+                    **token_updates,
+                }
+
+            if kind != "tool":
                 messages.append(
-                    {
-                        "role": "user",
-                        "content": "REJECTED: you have not modified any code yet. "
-                        "Reading files and passing the untouched tests proves "
-                        "nothing. Implement the change request now (write_file or "
-                        "apply_patch), then run the tests.",
-                    }
+                    {"role": "user", "content": "INVALID ACTION. Use {\"action\": "
+                    '"tool"|"done"}.'}
+                )
+                tool_calls += 1
+                continue
+
+            if tool_calls >= MAX_TOOL_CALLS_PER_ATTEMPT:
+                logger.event(
+                    "tool_budget_exhausted", step=state.get("step_id"),
+                    batch_dropped=len(actions),
                 )
                 return {
                     "messages": messages,
-                    "tool_calls": state.get("tool_calls", 0) + 1,
-                    "act_outcome": "tool",
+                    "tool_calls": tool_calls,
+                    "edits_made": edits_made,
+                    "act_outcome": "budget",
+                    "visible_passed": None,
                     **token_updates,
                 }
-            return {"messages": messages, "act_outcome": "done", **token_updates}
 
-        if action.get("action") != "tool":
-            messages.append(
-                {"role": "user", "content": "INVALID ACTION. Use {\"action\": "
-                '"tool"|"done"}.'}
+            name = action.get("tool", "")
+            args = action.get("args") or {}
+            try:
+                if name == "read_file":
+                    report = tools.read_file(str(args.get("path", "")))
+                elif name == "list_dir":
+                    report = tools.list_dir(str(args.get("path", ".")))
+                elif name == "write_file":
+                    report = tools.write_file(
+                        str(args.get("path", "")), str(args.get("content", ""))
+                    )
+                elif name == "apply_patch":
+                    report = tools.apply_patch(str(args.get("patch", "")))
+                elif name == "run_tests":
+                    report = tools.run_tests()
+                else:
+                    report = _tool_error(f"unknown tool: {name}")
+            except ToolError as exc:
+                report = _tool_error(str(exc))
+
+            # Richer logging for post-hoc failure analysis (no secrets, no bulk).
+            detail = ""
+            if name in ("read_file", "write_file"):
+                detail = (
+                    f"path={args.get('path', '')} "
+                    f"chars={len(str(args.get('content', '')))}"
+                )
+            logger.event(
+                "tool_call", step=state.get("step_id"), tool=name, ok=report.ok,
+                attempt=state.get("attempt", 0), detail=detail,
             )
-            return {
-                "messages": messages,
-                "tool_calls": state.get("tool_calls", 0) + 1,
-                "act_outcome": "tool",
-                **token_updates,
-            }
+            messages.append(_result_message(name, report.ok, report.output))
+            tool_calls += 1
 
-        # Execute one tool call.
-        name = action.get("tool", "")
-        args = action.get("args") or {}
-        try:
-            if name == "read_file":
-                report = tools.read_file(str(args.get("path", "")))
-            elif name == "list_dir":
-                report = tools.list_dir(str(args.get("path", ".")))
-            elif name == "write_file":
-                report = tools.write_file(str(args.get("path", "")), str(args.get("content", "")))
-            elif name == "apply_patch":
-                report = tools.apply_patch(str(args.get("patch", "")))
+            edited = name in ("write_file", "apply_patch") and report.ok
+            if edited:
+                edits_made = True
+                test_streak = 0
+                test_nudged = False
             elif name == "run_tests":
-                report = tools.run_tests()
-            else:
-                report = _tool_error(f"unknown tool: {name}")
-        except ToolError as exc:
-            report = _tool_error(str(exc))
-
-        # Richer logging for post-hoc failure analysis (no secrets, no bulk).
-        detail = ""
-        if name in ("read_file", "write_file"):
-            detail = f"path={args.get('path', '')} chars={len(str(args.get('content', '')))}"
-        logger.event(
-            "tool_call", step=state.get("step_id"), tool=name, ok=report.ok,
-            attempt=state.get("attempt", 0), detail=detail,
-        )
-        messages.append(_result_message(name, report.ok, report.output))
-
-        edited = name in ("write_file", "apply_patch") and report.ok
-        test_streak = state.get("test_streak", 0)
-        test_nudged = state.get("test_nudged", False)
-        if edited:
-            test_streak = 0
-            test_nudged = False
-        elif name == "run_tests":
-            test_streak += 1
-            # Loop guard: running tests repeatedly without changing code is a
-            # fixation, not work. Nudge once per streak; the budget still caps.
-            if test_streak >= 4 and not test_nudged:
-                logger.event(
-                    "test_loop_nudge", step=state.get("step_id"), streak=test_streak,
-                )
-                messages.append(
-                    {
-                        "role": "user",
-                        "content": f"You have run the tests {test_streak} times in "
-                        "a row without changing any code. If the tests pass, "
-                        "reply {\"action\": \"done\"}. If they fail, change the "
-                        "code to fix the failure — running them again changes "
-                        "nothing.",
-                    }
-                )
-                test_nudged = True
+                test_streak += 1
+                # Loop guard: running tests repeatedly without changing code
+                # is a fixation, not work. Nudge once per streak.
+                if test_streak >= 4 and not test_nudged:
+                    logger.event(
+                        "test_loop_nudge", step=state.get("step_id"),
+                        streak=test_streak,
+                    )
+                    messages.append(
+                        {
+                            "role": "user",
+                            "content": f"You have run the tests {test_streak} "
+                            "times in a row without changing any code. If the "
+                            "tests pass, reply {\"action\": \"done\"}. If they "
+                            "fail, change the code to fix the failure — running "
+                            "them again changes nothing.",
+                        }
+                    )
+                    test_nudged = True
 
         return {
             "messages": messages,
-            "tool_calls": state.get("tool_calls", 0) + 1,
-            "edits_made": state.get("edits_made", False) or edited,
+            "tool_calls": tool_calls,
+            "edits_made": edits_made,
             "test_streak": test_streak,
             "test_nudged": test_nudged,
             "act_outcome": "tool",
