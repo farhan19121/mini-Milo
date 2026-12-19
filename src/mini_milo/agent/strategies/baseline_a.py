@@ -82,6 +82,8 @@ def run_episode(
             "tool_calls": 0,
             "plan_done": False,
             "edits_made": False,
+            "test_streak": 0,
+            "test_nudged": False,
             "act_outcome": "tool",
             "visible_passed": None,
             "step_status": "",

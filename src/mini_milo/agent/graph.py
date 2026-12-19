@@ -215,16 +215,48 @@ def build_graph(
         except ToolError as exc:
             report = _tool_error(str(exc))
 
+        # Richer logging for post-hoc failure analysis (no secrets, no bulk).
+        detail = ""
+        if name in ("read_file", "write_file"):
+            detail = f"path={args.get('path', '')} chars={len(str(args.get('content', '')))}"
         logger.event(
             "tool_call", step=state.get("step_id"), tool=name, ok=report.ok,
-            attempt=state.get("attempt", 0),
+            attempt=state.get("attempt", 0), detail=detail,
         )
         messages.append(_result_message(name, report.ok, report.output))
+
         edited = name in ("write_file", "apply_patch") and report.ok
+        test_streak = state.get("test_streak", 0)
+        test_nudged = state.get("test_nudged", False)
+        if edited:
+            test_streak = 0
+            test_nudged = False
+        elif name == "run_tests":
+            test_streak += 1
+            # Loop guard: running tests repeatedly without changing code is a
+            # fixation, not work. Nudge once per streak; the budget still caps.
+            if test_streak >= 4 and not test_nudged:
+                logger.event(
+                    "test_loop_nudge", step=state.get("step_id"), streak=test_streak,
+                )
+                messages.append(
+                    {
+                        "role": "user",
+                        "content": f"You have run the tests {test_streak} times in "
+                        "a row without changing any code. If the tests pass, "
+                        "reply {\"action\": \"done\"}. If they fail, change the "
+                        "code to fix the failure — running them again changes "
+                        "nothing.",
+                    }
+                )
+                test_nudged = True
+
         return {
             "messages": messages,
             "tool_calls": state.get("tool_calls", 0) + 1,
             "edits_made": state.get("edits_made", False) or edited,
+            "test_streak": test_streak,
+            "test_nudged": test_nudged,
             "act_outcome": "tool",
             **token_updates,
         }
