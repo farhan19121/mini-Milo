@@ -195,10 +195,22 @@ Legend: [x] done, [~] done but needs owner action, [ ] not started.
       hidden tests each, but CR-04/05 rewrote whole files (repositories.py,
       orders.py) and silently repaired the earlier bugs — the cumulative
       suite passes fully from CR-04 on. Name this in the failure taxonomy.
-- [ ] Re-baseline, weak model on the fixed harness (running:
-      `lightning-A-5step-fixed`).
-- [ ] First failure chart from fixed-harness data (`charts.py --filter fixed`
-      excludes pre-batch-fix runs, which are invalid as measurements).
+- [x] Re-baseline, weak model (2026-12-19): `lightning-A-5step-fixed` —
+      **0/2 scored** (CR-01 fail 18/20, CR-02 fail 43/57, budget exhausted;
+      CR-03..05 skipped). Failure signature: 15 reads + 5 malformed
+      `apply_patch` attempts + **zero successful writes** on CR-01; on CR-02
+      only reads and tests, no code at all. Taxonomy entry: *"patch-
+      generation failure without fallback"* — a model capability gap, not a
+      harness bug (the git errors were returned every time).
+- [x] First failure chart from fixed-harness data (2026-12-19):
+      `charts.py --filter fixed`. **Ultra [1,0,0,1,1] vs Lightning
+      [0,0,...]** — the two-model contrast is real: the strong model
+      near-misses (2 tests short) and self-heals; the weak model cannot
+      produce working code at all. Cost: Ultra 1.33M tokens/5 steps;
+      Lightning exhausted 3M in ~2 steps.
+- [ ] Strategy B (checkpoints + rollback) vs these baselines. Open question
+      worth watching: Ultra *self-heals* CR-02/03 via later rewrites —
+      rollback could destroy that path. Report whatever the data says.
 
 ### Phase 3: scoring and strategies
 - [ ] Layer-2 rubric judge, `ruff`, `radon`.

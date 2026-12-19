@@ -23,7 +23,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parents[1]))  # make `mini_milo` importable
 
-from mini_milo.agent.strategies.baseline_a import run_episode  # noqa: E402
+from mini_milo.agent.strategies import baseline_a, baseline_b  # noqa: E402
 from mini_milo.agent.trajectory import TrajectoryLogger  # noqa: E402
 from mini_milo.sandbox import Sandbox, build_image, docker_available  # noqa: E402
 from mini_milo.tools import AgentTools  # noqa: E402
@@ -41,7 +41,11 @@ def main() -> int:
     parser.add_argument("--steps", type=int, default=None,
                         help="number of chain steps to run (default: all)")
     parser.add_argument("--name", default=None, help="run name (default: auto)")
+    parser.add_argument("--strategy", choices=["A", "B"], default="A",
+                        help="A: baseline (carry failures forward); "
+                             "B: A + test-gated checkpoints with rollback")
     args = parser.parse_args()
+    driver = baseline_a.run_episode if args.strategy == "A" else baseline_b.run_episode
 
     if not docker_available():
         print("Docker daemon is not reachable. Start Docker Desktop and retry.")
@@ -55,7 +59,7 @@ def main() -> int:
     logger = TrajectoryLogger(
         RUNS / f"{run_id}.jsonl",
         meta={"run_id": run_id, "model": "stub" if args.stub else (args.model or "default"),
-              "strategy": "A", "steps": [s.name for s in steps]},
+              "strategy": args.strategy, "steps": [s.name for s in steps]},
     )
 
     if args.stub:
@@ -75,7 +79,7 @@ def main() -> int:
 
     with Sandbox() as sandbox:
         tools = AgentTools(sandbox)
-        results = run_episode(
+        results = driver(
             sandbox=sandbox,
             tools=tools,
             model=model,

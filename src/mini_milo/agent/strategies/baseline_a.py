@@ -30,6 +30,7 @@ def run_episode(
     logger: Any,
     checkpoint_path: Path,
     max_steps: int | None = None,
+    rollback_on_failure: bool = False,
 ) -> list[dict[str, Any]]:
     import sqlite3
 
@@ -45,6 +46,7 @@ def run_episode(
     messages: list[dict[str, Any]] = []
     tokens = {"prompt_tokens": 0, "completion_tokens": 0}
     budget_exhausted = False
+    last_checkpoint: str | None = None  # strategy B: git sha of last passed step
 
     for index, step_dir in enumerate(steps):
         step_id = step_dir.name
@@ -124,5 +126,31 @@ def run_episode(
             }
         )
         logger.event("step_end", **results[-1])
+
+        # Strategy B: test-gated checkpoints with rollback on failure.
+        # A passed step is committed; a failed (or crashed) step is rolled
+        # back to the last checkpoint so the next CR starts from known-good
+        # code. The agent's conversation history is deliberately kept.
+        if rollback_on_failure:
+            if score.passed:
+                commit = sandbox.exec_shell(
+                    "cd /workspace && git add -A && "
+                    f'git commit -qm "checkpoint: {step_id} passed" && '
+                    "git rev-parse HEAD"
+                )
+                if commit.ok and commit.stdout.strip():
+                    last_checkpoint = commit.stdout.strip().splitlines()[-1]
+                    logger.event(
+                        "checkpoint_created", step=step_id,
+                        sha=last_checkpoint[:12],
+                    )
+            elif last_checkpoint is not None:
+                rollback = sandbox.exec_shell(
+                    f"cd /workspace && git reset --hard {last_checkpoint}"
+                )
+                logger.event(
+                    "rollback", step=step_id, to=last_checkpoint[:12],
+                    ok=rollback.ok,
+                )
 
     return results
