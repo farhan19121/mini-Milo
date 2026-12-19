@@ -38,23 +38,37 @@ class NimModel:
         self.base_url = os.environ.get("NVIDIA_BASE_URL", self.DEFAULT_BASE_URL)
 
     def chat(self, messages: list[dict], max_tokens: int = 4000) -> LLMReply:
+        import time
+
         import litellm  # imported lazily so stub runs need no extras
 
-        response = litellm.completion(
-            # openai/ route + explicit base_url = any OpenAI-compatible API,
-            # which is exactly what NVIDIA NIM is.
-            model=f"openai/{self.model}",
-            messages=messages,
-            max_tokens=max_tokens,
-            api_base=self.base_url,
-            api_key=os.environ.get("NVIDIA_API_KEY"),
-        )
-        usage = getattr(response, "usage", None)
-        return LLMReply(
-            text=response.choices[0].message.content or "",
-            prompt_tokens=getattr(usage, "prompt_tokens", 0) or 0,
-            completion_tokens=getattr(usage, "completion_tokens", 0) or 0,
-        )
+        # Transient API errors (measured: NIM connection drops) must not
+        # kill an episode. Retry with backoff before giving up.
+        last_error: Exception | None = None
+        for attempt in range(3):
+            try:
+                response = litellm.completion(
+                    # openai/ route + explicit base_url = any
+                    # OpenAI-compatible API, which is what NVIDIA NIM is.
+                    model=f"openai/{self.model}",
+                    messages=messages,
+                    max_tokens=max_tokens,
+                    api_base=self.base_url,
+                    api_key=os.environ.get("NVIDIA_API_KEY"),
+                    timeout=180,
+                    num_retries=2,
+                )
+                usage = getattr(response, "usage", None)
+                return LLMReply(
+                    text=response.choices[0].message.content or "",
+                    prompt_tokens=getattr(usage, "prompt_tokens", 0) or 0,
+                    completion_tokens=getattr(usage, "completion_tokens", 0) or 0,
+                )
+            except Exception as exc:  # noqa: BLE001 - retry anything transient
+                last_error = exc
+                if attempt < 2:
+                    time.sleep(5 * (attempt + 1))
+        raise last_error  # type: ignore[misc]
 
 
 _FENCE_RE = re.compile(r"```(?:json)?\s*(.*?)```", re.DOTALL)
