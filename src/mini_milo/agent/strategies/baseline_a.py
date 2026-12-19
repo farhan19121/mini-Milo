@@ -92,10 +92,22 @@ def run_episode(
             **tokens,
             "budget_exhausted": False,
         }
-        try:
-            state_out = graph.invoke(state_in, config=config)
-        except Exception as exc:  # a broken step must not kill the episode
-            logger.event("step_crashed", step=step_id, error=f"{type(exc).__name__}: {exc}"[:300])
+        # A crashed step gets one whole-step retry (transient API errors
+        # measured: NIM connection drops killed two steps in one episode).
+        state_out = None
+        for crash_attempt in range(2):
+            try:
+                state_out = graph.invoke(state_in, config=config)
+                break
+            except Exception as exc:  # noqa: BLE001 - episode must survive
+                logger.event(
+                    "step_crashed", step=step_id, crash_attempt=crash_attempt,
+                    error=f"{type(exc).__name__}: {exc}"[:300],
+                )
+                if crash_attempt == 0:
+                    logger.event("step_retry_after_crash", step=step_id)
+                    state_in = {**state_in, "attempt": 0, "tool_calls": 0}
+        if state_out is None:
             results.append({"step": step_id, "agent": "crashed", "scored": False})
             messages = state_in["messages"]
             continue

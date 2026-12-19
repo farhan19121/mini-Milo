@@ -42,10 +42,11 @@ class NimModel:
 
         import litellm  # imported lazily so stub runs need no extras
 
-        # Transient API errors (measured: NIM connection drops) must not
-        # kill an episode. Retry with backoff before giving up.
+        # Transient API errors (measured: NIM connection drops killed two
+        # steps in one episode) must not kill an episode. Retry with
+        # increasing backoff before giving up.
         last_error: Exception | None = None
-        for attempt in range(3):
+        for attempt in range(5):
             try:
                 response = litellm.completion(
                     # openai/ route + explicit base_url = any
@@ -66,8 +67,8 @@ class NimModel:
                 )
             except Exception as exc:  # noqa: BLE001 - retry anything transient
                 last_error = exc
-                if attempt < 2:
-                    time.sleep(5 * (attempt + 1))
+                if attempt < 4:
+                    time.sleep(5 * (attempt + 1))  # 5s, 10s, 15s, 20s
         raise last_error  # type: ignore[misc]
 
 
