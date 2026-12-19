@@ -213,10 +213,19 @@ Legend: [x] done, [~] done but needs owner action, [ ] not started.
       rollback could destroy that path. Report whatever the data says.
 
 ### Phase 3: scoring and strategies
+- [x] Strategy B implemented (2026-12-19): `strategies/baseline_b.py` +
+      `rollback_on_failure` in the driver; runner `--strategy A|B`. Passed
+      step -> git checkpoint; failed/crashed step -> reset to last
+      checkpoint; agent history kept. Rollback mechanics verified directly
+      in a sandbox. **Run in flight: `ultra-B-5step` vs the A baseline
+      `[1,0,0,1,1]`.** Expected dynamic: after rolling back CR-02/03, the
+      CR-04 visible suite (which includes those steps' tests) starts red —
+      the agent either repairs under that pressure or drowns in it. Either
+      outcome is reportable.
+- [ ] Strategy C (rolling summary memory), D (B+C).
 - [ ] Layer-2 rubric judge, `ruff`, `radon`.
-- [ ] Anti-cheat checks.
+- [ ] Anti-cheat hardening (checksum tamper detection already in scoring).
 - [ ] Eval runner with caching (chains x models x seeds).
-- [ ] Strategies B, C, D (section 8).
 
 ### Phase 4: analysis and launch
 - [ ] Charts, failure taxonomy, Streamlit viewer.
