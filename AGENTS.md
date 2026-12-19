@@ -171,7 +171,25 @@ Legend: [x] done, [~] done but needs owner action, [ ] not started.
 - [x] Trajectory logging to JSONL (2026-12-18): `agent/trajectory.py`,
       one event per LLM call / tool call / decision / score; runs land in
       `runs/` (gitignored).
-- [ ] First failure chart (success against step number).
+- [x] First failure chart tooling (2026-12-19): `src/mini_milo/analysis/`
+      (summary.py, charts.py) → `runs/charts/failure_curve.png` +
+      `cost_per_step.png`; stub runs excluded by default.
+- [x] Live model experiments (2026-12-18/19): NIM `nemotron-3.5-lightning-30b-a3b`
+      and `nemotron-3-ultra-550b-a55b` (vetted with `runner/model_check.py`:
+      26 tok/s, clean protocol). **CRITICAL HARNESS BUG FOUND AND FIXED:**
+      models batch multiple JSON actions per turn; the parser kept only the
+      first, silently truncating intent. Checkpoint forensics proved it:
+      incomplete writes reported as done, re-read thrash, test fixation —
+      all artifacts of the bug, not model quality. Fixed by executing whole
+      batches (commit "CRITICAL FIX"). After the fix, Ultra passed CR-01 in
+      5 calls / 14k tokens / 79s (vs 61 calls / 763k / fail before).
+      **Consequence: all pre-fix run scores (0/3 for both models) are invalid
+      as model measurements — re-baseline both models on the fixed harness.**
+      Other fixes from live runs: done-without-edits guard, test-loop nudge,
+      compact test output, NIM retry+timeout, recursion limit, crash-resilient
+      driver, prompt/completion token logging.
+- [ ] Re-baseline both models on the fixed harness (Ultra 5-step running).
+- [ ] First failure chart from fixed-harness data.
 
 ### Phase 3: scoring and strategies
 - [ ] Layer-2 rubric judge, `ruff`, `radon`.
