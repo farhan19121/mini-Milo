@@ -188,8 +188,17 @@ Legend: [x] done, [~] done but needs owner action, [ ] not started.
       Other fixes from live runs: done-without-edits guard, test-loop nudge,
       compact test output, NIM retry+timeout, recursion limit, crash-resilient
       driver, prompt/completion token logging.
-- [ ] Re-baseline both models on the fixed harness (Ultra 5-step running).
-- [ ] First failure chart from fixed-harness data.
+- [x] Re-baseline, strong model (2026-12-19): `ultra-A-5step-fixed` —
+      **3/5 scored** `[CR-01 pass, CR-02 fail(2/57), CR-03 fail(2/77),
+      CR-04 pass, CR-05 pass]`; 38 calls, 1.33M prompt tokens, 22 min.
+      Notable finding **"self-healing via rewrite"**: CR-02/03 failed by two
+      hidden tests each, but CR-04/05 rewrote whole files (repositories.py,
+      orders.py) and silently repaired the earlier bugs — the cumulative
+      suite passes fully from CR-04 on. Name this in the failure taxonomy.
+- [ ] Re-baseline, weak model on the fixed harness (running:
+      `lightning-A-5step-fixed`).
+- [ ] First failure chart from fixed-harness data (`charts.py --filter fixed`
+      excludes pre-batch-fix runs, which are invalid as measurements).
 
 ### Phase 3: scoring and strategies
 - [ ] Layer-2 rubric judge, `ruff`, `radon`.
