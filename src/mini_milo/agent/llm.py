@@ -113,7 +113,11 @@ def parse_actions(text: str) -> list[dict]:
     caused most early 'failures'). Execute the whole batch instead.
     """
     actions: list[dict] = []
+    seen: set[str] = set()
     for candidate in _json_candidates(text):
+        if candidate in seen:
+            continue  # a fenced block is also found by the brace scan
+        seen.add(candidate)
         try:
             parsed = json.loads(candidate)
         except json.JSONDecodeError:
