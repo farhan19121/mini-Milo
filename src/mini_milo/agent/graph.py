@@ -27,7 +27,9 @@ MAX_TOKENS_PER_CALL = 4000
 MAX_ATTEMPTS = 2  # one retry per step
 # Measured: one busy CR-01 attempt burns ~500k prompt tokens under strategy A
 # (full history resent every call). Budget an episode, not a step.
-GLOBAL_TOKEN_BUDGET = 3_000_000
+# Raised 3M->8M (2026-12-22): an 8-step run already consumed ~3M, so a full
+# 14-step strategy-A episode needs ~8M. Still a hard cap, not a target.
+GLOBAL_TOKEN_BUDGET = 8_000_000
 
 SYSTEM_PROMPT = """\
 You are a coding agent working on TinyShop, a FastAPI + SQLite shop backend.
