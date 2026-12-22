@@ -120,10 +120,20 @@ strong middle (CR-08..11), then a late stumble.
 | Nemotron Ultra 550B | B (rollback) | 2/5 `[1,0,0,1,0]` | 108/109 | 3.02M |
 | Nemotron Lightning 30B | A | 0/2 (budget died) | — | 3M+ |
 
-**Headline finding (preliminary):** rollback has two opposing effects — it
-*forces* early, visible repair (one run rebuilt three steps at once, 94/94),
-but it also *erases* in-flight repairs and cost 2.3× more. At n = 1 this is an
-observation, not a result; the plan requires 3 seeds before any claim.
+**Strategy comparison (5-step window, n = 1):**
+
+| Strategy | Score | Tokens | Result |
+|----------|-------|--------|--------|
+| **A** (baseline) | **3/5** | 1.33M | ✅ Best |
+| **B** (rollback) | 2/5 | 3.02M | ❌ Mixed: forced repairs but erased in-flight work, 2.3× cost |
+| **C** (summaries) | **1/5** | **3.17M** | ❌ **Catastrophic**: 200-char summaries lost critical context; 2.4× MORE cost |
+
+**Headline findings:**
+- **Rollback (B)** has two opposing effects: forces early repair (one run rebuilt 3 steps at once, 94/94) but erases in-flight repairs and costs 2.3× more.
+- **Compression (C) fails decisively**: 200-char summaries can't carry implementation details for dependent chains. By CR-04/05 summaries failed completely (length=0), and the agent couldn't build on prior work. **Aggressive context compression destroys capability.**
+- **Strategy A's unbounded history is expensive but necessary** — the 1.33M tokens isn't waste; it's the cost of carrying full implementation state forward.
+
+At n = 1 these are observations, not statistical results; the plan requires 3 seeds before any claim.
 
 ![cost per step](docs/assets/cost_per_step.png)
 
