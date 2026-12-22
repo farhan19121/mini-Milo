@@ -23,7 +23,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parents[1]))  # make `mini_milo` importable
 
-from mini_milo.agent.strategies import baseline_a, baseline_b  # noqa: E402
+from mini_milo.agent.strategies import baseline_a, baseline_b, baseline_c  # noqa: E402
 from mini_milo.agent.trajectory import TrajectoryLogger  # noqa: E402
 from mini_milo.sandbox import Sandbox, build_image, docker_available  # noqa: E402
 from mini_milo.tools import AgentTools  # noqa: E402
@@ -41,11 +41,16 @@ def main() -> int:
     parser.add_argument("--steps", type=int, default=None,
                         help="number of chain steps to run (default: all)")
     parser.add_argument("--name", default=None, help="run name (default: auto)")
-    parser.add_argument("--strategy", choices=["A", "B"], default="A",
-                        help="A: baseline (carry failures forward); "
-                             "B: A + test-gated checkpoints with rollback")
+    parser.add_argument("--strategy", choices=["A", "B", "C"], default="A",
+                        help="A: baseline (full history, no rollback); "
+                             "B: A + test-gated checkpoints with rollback; "
+                             "C: rolling summary memory (bounds context size)")
     args = parser.parse_args()
-    driver = baseline_a.run_episode if args.strategy == "A" else baseline_b.run_episode
+    driver = {
+        "A": baseline_a.run_episode,
+        "B": baseline_b.run_episode,
+        "C": baseline_c.run_episode,
+    }[args.strategy]
 
     if not docker_available():
         print("Docker daemon is not reachable. Start Docker Desktop and retry.")

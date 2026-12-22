@@ -1,1 +1,1 @@
-"""Agent strategies. A: baseline (full history, no rollback). B/C/D later."""
+"""Agent strategies. A: baseline (full history). B: + rollback. C: + summaries."""
