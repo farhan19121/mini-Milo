@@ -87,7 +87,32 @@ python src/mini_milo/runner/run_episode.py --steps 5 --strategy A \
 
 ## Results so far (honest, n = 1 per cell)
 
-5-step window, fixed harness. Full 14-step curve in progress.
+**12-step run** (budget cap hit at CR-13), fixed harness, Nemotron Ultra 550B,
+strategy A. Full 14-step curve in progress.
+
+| Step | Verdict | Cumulative tests |
+|------|---------|------------------|
+| CR-01 | ✅ | 28/28 |
+| CR-02 | ❌ | 1 failed (56) |
+| CR-03 | ❌ | 1 failed (78) |
+| CR-04 | ✅ | 94/94 |
+| CR-05 | ✅ | 109/109 |
+| CR-06 | ✅ | 121/121 |
+| CR-07 | ❌ | 11 failed (126) — tax |
+| CR-08 | ✅ | 152/152 — refactor |
+| CR-09 | ✅ | 167/167 |
+| CR-10 | ✅ | 181/181 |
+| CR-11 | ✅ | status machine |
+| CR-12 | ❌ | reservations |
+| CR-13 | — | budget cap (8M tokens) |
+| CR-14 | — | budget cap |
+
+**Score: 8/12 (67%)** across 12 steps. Failures cluster around boundary/rounding
+rules (CR-02/03: 1 test each) and complex allocation (CR-07 tax: 11 tests,
+CR-12 reservations). The curve shows a **mid-chain recovery arc**: early failures,
+strong middle (CR-08..11), then a late stumble.
+
+**5-step window (for comparison):**
 
 | Model | Strategy | Per-step | Final cumulative | Tokens |
 |-------|----------|----------|------------------|--------|
