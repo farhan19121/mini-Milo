@@ -1,0 +1,30 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  verify-chain:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      
+      - name: Install dependencies
+        run: |
+          pip install fastapi uvicorn httpx pytest pydantic
+      
+      - name: Run chain verification
+        run: |
+          python src/mini_milo/chains/chain_01/verify_chain.py
+      
+      - name: Run agent protocol tests
+        run: |
+          python -m pytest tests/test_agent_protocol.py -v
