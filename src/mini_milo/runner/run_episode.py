@@ -16,6 +16,7 @@ Outputs: runs/<name>.jsonl (trajectory), runs/<name>.checks.sqlite
 from __future__ import annotations
 
 import argparse
+import os
 import sys
 import time
 from pathlib import Path
@@ -38,6 +39,8 @@ def main() -> int:
                         help="use the scripted stub model (plumbing test, not a result)")
     parser.add_argument("--model", default=None,
                         help="LiteLLM model id (default: $MINI_MILO_MODEL or a cheap NIM model)")
+    parser.add_argument("--provider", choices=["nim", "munito"], default="nim",
+                        help="API provider: nim (NVIDIA NIM) or munito (Munito AI)")
     parser.add_argument("--steps", type=int, default=None,
                         help="number of chain steps to run (default: all)")
     parser.add_argument("--name", default=None, help="run name (default: auto)")
@@ -71,6 +74,14 @@ def main() -> int:
         from mini_milo.agent.llm import StubModel
 
         model = StubModel(CHAIN)
+    elif args.provider == "munito":
+        from mini_milo.agent.llm import OpenAICompatModel
+
+        # Set env vars for Munito AI
+        os.environ["MODEL_API_KEY"] = os.environ.get("DEEPSEEK_API_KEY", "")
+        os.environ["MODEL_BASE_URL"] = "https://api.munito.ai/inference/v1"
+        os.environ["MODEL_NAME"] = args.model or "deepseek-ai/deepseek-v4.1-flash-1214"
+        model = OpenAICompatModel()
     else:
         from mini_milo.agent.llm import NimModel
 

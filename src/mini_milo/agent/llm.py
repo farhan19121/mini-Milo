@@ -1,8 +1,9 @@
-"""The model layer: one interface, two implementations.
+"""The model layer: one interface, multiple implementations.
 
-- NimModel: real LLM calls through LiteLLM against NVIDIA NIM
-  (OpenAI-compatible). The key lives in the NVIDIA_API_KEY env var and is
-  never logged.
+- OpenAICompatModel: real LLM calls through LiteLLM against any
+  OpenAI-compatible endpoint (NVIDIA NIM, Munito AI, etc.). The key and
+  base URL come from env vars.
+- NimModel: legacy wrapper for NVIDIA NIM (kept for backward compat).
 - StubModel: stage-1 plumbing test. A scripted "oracle" that applies the
   step's reference patch through the same protocol a real model must use.
   It proves graph wiring, tool execution, scoring and logging with zero API
@@ -24,38 +25,45 @@ class LLMReply:
     completion_tokens: int = 0
 
 
-class NimModel:
-    """Real model via LiteLLM, talking to NVIDIA NIM's OpenAI-compatible
-    endpoint. `model` is the NIM model id, e.g.
-    "nvidia/nemotron-3.5-lightning-30b-a3b" or "qwen/qwen4-35b-a3b".
-    Override the endpoint with NVIDIA_BASE_URL if ever needed."""
+class OpenAICompatModel:
+    """Real model via LiteLLM, talking to any OpenAI-compatible endpoint.
 
-    DEFAULT_BASE_URL = "https://integrate.api.nvidia.com/v1"
-    DEFAULT_MODEL = "nvidia/nemotron-3.5-lightning-30b-a3b"
+    Works with NVIDIA NIM, Munito AI, or any provider that exposes an
+    OpenAI-compatible /chat/completions endpoint.
+
+    Environment variables:
+      MODEL_API_KEY: the API key (required)
+      MODEL_BASE_URL: the base URL (required)
+      MODEL_NAME: the model identifier (can also be passed to __init__)
+    """
 
     def __init__(self, model: str | None = None) -> None:
-        self.model = model or os.environ.get("MINI_MILO_MODEL", self.DEFAULT_MODEL)
-        self.base_url = os.environ.get("NVIDIA_BASE_URL", self.DEFAULT_BASE_URL)
+        self.model = model or os.environ.get("MODEL_NAME", "")
+        self.base_url = os.environ.get("MODEL_BASE_URL", "")
+        self.api_key = os.environ.get("MODEL_API_KEY", "")
+
+        if not self.model or not self.base_url or not self.api_key:
+            raise ValueError(
+                "OpenAICompatModel requires MODEL_API_KEY, MODEL_BASE_URL, "
+                "and MODEL_NAME environment variables (or model passed to __init__)"
+            )
 
     def chat(self, messages: list[dict], max_tokens: int = 4000) -> LLMReply:
         import time
 
         import litellm  # imported lazily so stub runs need no extras
 
-        # Transient API errors (measured: NIM connection drops killed two
-        # steps in one episode) must not kill an episode. Retry with
+        # Transient API errors must not kill an episode. Retry with
         # increasing backoff before giving up.
         last_error: Exception | None = None
         for attempt in range(5):
             try:
                 response = litellm.completion(
-                    # openai/ route + explicit base_url = any
-                    # OpenAI-compatible API, which is what NVIDIA NIM is.
                     model=f"openai/{self.model}",
                     messages=messages,
                     max_tokens=max_tokens,
                     api_base=self.base_url,
-                    api_key=os.environ.get("NVIDIA_API_KEY"),
+                    api_key=self.api_key,
                     timeout=180,
                     num_retries=2,
                 )
@@ -70,6 +78,21 @@ class NimModel:
                 if attempt < 4:
                     time.sleep(5 * (attempt + 1))  # 5s, 10s, 15s, 20s
         raise last_error  # type: ignore[misc]
+
+
+class NimModel(OpenAICompatModel):
+    """Legacy wrapper for NVIDIA NIM (kept for backward compat)."""
+
+    DEFAULT_BASE_URL = "https://integrate.api.nvidia.com/v1"
+    DEFAULT_MODEL = "nvidia/nemotron-3.5-lightning-30b-a3b"
+
+    def __init__(self, model: str | None = None) -> None:
+        # Set env vars so the parent class can read them
+        os.environ.setdefault("NVIDIA_API_KEY", os.environ.get("NVIDIA_API_KEY", ""))
+        os.environ.setdefault("MODEL_API_KEY", os.environ.get("NVIDIA_API_KEY", ""))
+        os.environ.setdefault("MODEL_BASE_URL", os.environ.get("NVIDIA_BASE_URL", self.DEFAULT_BASE_URL))
+        os.environ.setdefault("MODEL_NAME", model or os.environ.get("MINI_MILO_MODEL", self.DEFAULT_MODEL))
+        super().__init__(model=model)
 
 
 _FENCE_RE = re.compile(r"```(?:json)?\s*(.*?)```", re.DOTALL)
